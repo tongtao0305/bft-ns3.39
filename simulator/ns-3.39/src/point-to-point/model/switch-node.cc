@@ -263,34 +263,47 @@ bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> pack
 	return true;
 }
 
-bool SwitchNode::IorsBind(const IorsKey& key, uint64_t value, bool& conflict) {
-	auto existing = m_iorsEntries.find(key);
-	if (existing != m_iorsEntries.end() && existing->second.expires <= Simulator::Now()) {
-		m_iorsEntries.erase(existing);
-		++m_iorsExpired;
-		existing = m_iorsEntries.end();
+bool SwitchNode::IorsBind(std::initializer_list<std::pair<IorsKey, uint64_t>> bindings, bool& conflict) {
+	conflict = false;
+	for (const auto& binding : bindings) {
+		auto existing = m_iorsEntries.find(binding.first);
+		if (existing != m_iorsEntries.end() && existing->second.expires > Simulator::Now() &&
+			existing->second.value != binding.second) {
+			conflict = true;
+			return true;
+		}
 	}
-	if (existing != m_iorsEntries.end()) {
-		conflict = existing->second.value != value;
-		return true;
-	}
-	uint64_t fingerprint = 1469598103934665603ULL;
-	auto mix = [&fingerprint](uint64_t word) {
-		fingerprint ^= word;
-		fingerprint *= 1099511628211ULL;
+	auto fingerprintFor = [this](const IorsKey& key) {
+		uint64_t fingerprint = 1469598103934665603ULL;
+		auto mix = [&fingerprint](uint64_t word) {
+			fingerprint ^= word;
+			fingerprint *= 1099511628211ULL;
+		};
+		mix(std::get<0>(key)); mix(std::get<1>(key)); mix(std::get<2>(key)); mix(std::get<3>(key));
+		if (m_iorsFingerprintBits < 64) fingerprint &= (1ULL << m_iorsFingerprintBits) - 1;
+		return fingerprint;
 	};
-	mix(std::get<0>(key)); mix(std::get<1>(key)); mix(std::get<2>(key)); mix(std::get<3>(key));
-	if (m_iorsFingerprintBits < 64) fingerprint &= (1ULL << m_iorsFingerprintBits) - 1;
-	auto owner = m_iorsFingerprints.find(fingerprint);
-	if (owner != m_iorsFingerprints.end() && owner->second.second <= Simulator::Now()) {
-		m_iorsFingerprints.erase(owner);
-		owner = m_iorsFingerprints.end();
+	uint32_t missing = 0;
+	for (auto binding = bindings.begin(); binding != bindings.end(); ++binding) {
+		auto existing = m_iorsEntries.find(binding->first);
+		if (existing != m_iorsEntries.end() && existing->second.expires > Simulator::Now()) continue;
+		++missing;
+		uint64_t fingerprint = fingerprintFor(binding->first);
+		auto owner = m_iorsFingerprints.find(fingerprint);
+		if (owner != m_iorsFingerprints.end() && owner->second.second > Simulator::Now() &&
+			owner->second.first != binding->first) {
+			++m_iorsCollisionBypass;
+			return false;
+		}
+		for (auto prior = bindings.begin(); prior != binding; ++prior) {
+			if (prior->first != binding->first && fingerprintFor(prior->first) == fingerprint) {
+				++m_iorsCollisionBypass;
+				return false;
+			}
+		}
 	}
-	if (owner != m_iorsFingerprints.end() && owner->second.first != key) {
-		++m_iorsCollisionBypass;
-		return false;
-	}
-	if (m_iorsEntries.size() >= m_iorsCapacity) {
+	if (missing == 0) return true;
+	if (m_iorsEntries.size() + missing > m_iorsCapacity) {
 		for (auto it = m_iorsEntries.begin(); it != m_iorsEntries.end();) {
 			if (it->second.expires <= Simulator::Now()) {
 				it = m_iorsEntries.erase(it);
@@ -299,19 +312,26 @@ bool SwitchNode::IorsBind(const IorsKey& key, uint64_t value, bool& conflict) {
 			else ++it;
 		}
 	}
-	if (m_iorsFingerprints.size() >= m_iorsCapacity) {
+	if (m_iorsFingerprints.size() + missing > m_iorsCapacity) {
 		for (auto it = m_iorsFingerprints.begin(); it != m_iorsFingerprints.end();) {
 			if (it->second.second <= Simulator::Now()) it = m_iorsFingerprints.erase(it);
 			else ++it;
 		}
 	}
-	if (m_iorsEntries.size() >= m_iorsCapacity) {
+	if (m_iorsEntries.size() + missing > m_iorsCapacity) {
 		++m_iorsCapacityBypass;
 		return false;
 	}
-	m_iorsEntries.emplace(key, IorsEntry{value, Simulator::Now() + m_iorsTtl});
-	m_iorsFingerprints[fingerprint] = {key, Simulator::Now() + m_iorsTtl};
-	conflict = false;
+	for (const auto& binding : bindings) {
+		auto existing = m_iorsEntries.find(binding.first);
+		if (existing != m_iorsEntries.end() && existing->second.expires > Simulator::Now()) continue;
+		if (existing != m_iorsEntries.end()) {
+			m_iorsEntries.erase(existing);
+			++m_iorsExpired;
+		}
+		m_iorsEntries.emplace(binding.first, IorsEntry{binding.second, Simulator::Now() + m_iorsTtl});
+		m_iorsFingerprints[fingerprintFor(binding.first)] = {binding.first, Simulator::Now() + m_iorsTtl};
+	}
 	return true;
 }
 
@@ -350,18 +370,18 @@ bool SwitchNode::IorsInspect(Ptr<Packet> packet, const CustomHeader& header, uin
 		uint32_t clientId = read32(base + 50);
 		uint64_t requestId = read64(base + 54);
 		bool conflict = false;
-		bool reverseConflict = false;
 		if (kind == 30 || kind == 65) {
-			if (!IorsBind(IorsKey{0, view, slot, 0}, digest, conflict)) return false;
-			if (!IorsBind(IorsKey{4, view, digest, 0}, slot, reverseConflict)) return false;
-			bool clientSequenceConflict = false;
-			IorsBind(IorsKey{1, view, requestId, clientId}, slot, clientSequenceConflict);
+			if (!IorsBind({{IorsKey{0, view, slot, 0}, digest},
+				{IorsKey{4, view, digest, 0}, slot}}, conflict)) return false;
+			if (!conflict) {
+				bool clientSequenceConflict = false;
+				IorsBind({{IorsKey{1, view, requestId, clientId}, slot}}, clientSequenceConflict);
+			}
 		} else {
 			const uint8_t keySpace = kind == 40 ? 2 : 3;
-			if (!IorsBind(IorsKey{keySpace, view, slot, 0}, digest, conflict)) return false;
-			if (!IorsBind(IorsKey{static_cast<uint8_t>(keySpace + 3), view, digest, 0}, slot, reverseConflict)) return false;
+			if (!IorsBind({{IorsKey{keySpace, view, slot, 0}, digest},
+				{IorsKey{static_cast<uint8_t>(keySpace + 3), view, digest, 0}, slot}}, conflict)) return false;
 		}
-		conflict = conflict || reverseConflict;
 		if (!conflict) return false;
 		if (m_iorsDetectOnly) {
 			++m_iorsEquivocation;

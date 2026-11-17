@@ -8,6 +8,7 @@
 #include "ns3/qbb-header.h"
 #include "ns3/rdma-driver.h"
 #include "ns3/simulator.h"
+#include "ns3/switch-node.h"
 #include "ns3/test.h"
 
 namespace ns3 {
@@ -211,6 +212,87 @@ class RuntimeTransportTestCase : public TestCase {
     uint32_t m_delivered{0};
 };
 
+class IorsBindingIsolationTestCase : public TestCase {
+  public:
+    IorsBindingIsolationTestCase() : TestCase("IORS conflicts and already marked packets never change binding state") {}
+  private:
+    ConsensusMessage Inspect(Ptr<SwitchNode> node, uint64_t sequence, uint64_t digest, bool marked = false,
+                             uint64_t requestId = 0) {
+        ConsensusMessage message;
+        message.type = ConsensusMessageType::BIDL_TRANSACTION;
+        message.instanceId = sequence;
+        message.digest = digest;
+        message.clientId = 1000;
+        message.requestId = requestId == 0 ? sequence : requestId;
+        message.iorsPresent = true;
+        message.iorsMarked = marked;
+        auto packet = message.ToPacket();
+        CustomHeader header;
+        node->IorsInspect(packet, header, 0);
+        ConsensusMessage::FromPacket(packet, message);
+        return message;
+    }
+    void CheckUnchanged(Ptr<SwitchNode> node, const std::map<SwitchNode::IorsKey, SwitchNode::IorsEntry>& entries,
+                        const std::map<uint64_t, std::pair<SwitchNode::IorsKey, Time>>& fingerprints) {
+        NS_TEST_ASSERT_MSG_EQ(node->m_iorsEntries.size(), entries.size(), "Conflict inserted a binding");
+        NS_TEST_ASSERT_MSG_EQ((node->m_iorsFingerprints == fingerprints), true, "Conflict changed fingerprint state");
+        for (const auto& binding : entries) {
+            auto found = node->m_iorsEntries.find(binding.first);
+            NS_TEST_ASSERT_MSG_EQ((found != node->m_iorsEntries.end()), true, "Conflict removed a binding");
+            if (found == node->m_iorsEntries.end()) continue;
+            NS_TEST_ASSERT_MSG_EQ(found->second.value, binding.second.value, "Conflict overwrote a binding");
+            NS_TEST_ASSERT_MSG_EQ(found->second.expires, binding.second.expires, "Conflict refreshed a binding");
+        }
+    }
+    void DoRun() override {
+        auto node = CreateObject<SwitchNode>();
+        node->m_iorsMode = 1;
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 1, 101).iorsMarked, false, "Initial legal packet was marked");
+        auto entries = node->m_iorsEntries;
+        auto fingerprints = node->m_iorsFingerprints;
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 2, 101).iorsMarked, true, "Digest replay was not marked");
+        CheckUnchanged(node, entries, fingerprints);
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 2, 102).iorsMarked, false, "Replay poisoned the next legal sequence");
+        entries = node->m_iorsEntries;
+        fingerprints = node->m_iorsFingerprints;
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 1, 103).iorsMarked, true, "Sequence conflict was not marked");
+        CheckUnchanged(node, entries, fingerprints);
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 3, 103).iorsMarked, false, "Sequence conflict poisoned a new digest");
+        entries = node->m_iorsEntries;
+        fingerprints = node->m_iorsFingerprints;
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 4, 104, true).iorsMarked, true, "An existing mark was lost");
+        CheckUnchanged(node, entries, fingerprints);
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 4, 105).iorsMarked, false, "An already marked packet poisoned downstream state");
+        NS_TEST_ASSERT_MSG_EQ(node->GetIorsAlreadyMarked(), 1, "Already marked packet was not bypassed");
+        NS_TEST_ASSERT_MSG_EQ(Inspect(node, 5, 106, false, 1).iorsMarked, false,
+                              "Client-to-sequence bookkeeping incorrectly triggered a mark");
+        NS_TEST_ASSERT_MSG_EQ(node->m_iorsEntries.at(SwitchNode::IorsKey{1, 0, 1, 1000}).value, 1,
+                              "Client bookkeeping overwrote an existing binding");
+        auto downstream = CreateObject<SwitchNode>();
+        downstream->m_iorsMode = 1;
+        Inspect(downstream, 1, 101, true);
+        NS_TEST_ASSERT_MSG_EQ(downstream->m_iorsEntries.empty(), true, "Downstream switch learned from a marked packet");
+        NS_TEST_ASSERT_MSG_EQ(downstream->m_iorsFingerprints.empty(), true, "Marked packet created a downstream fingerprint");
+        auto full = CreateObject<SwitchNode>();
+        full->m_iorsMode = 1;
+        full->m_iorsCapacity = 4;
+        Inspect(full, 1, 101);
+        entries = full->m_iorsEntries;
+        fingerprints = full->m_iorsFingerprints;
+        NS_TEST_ASSERT_MSG_EQ(Inspect(full, 2, 102).iorsMarked, false, "Capacity bypass incorrectly marked a packet");
+        CheckUnchanged(full, entries, fingerprints);
+        NS_TEST_ASSERT_MSG_GT(full->GetIorsCapacityBypass(), 0, "Capacity fallback was not exercised");
+        auto collision = CreateObject<SwitchNode>();
+        collision->m_iorsMode = 1;
+        collision->m_iorsFingerprintBits = 1;
+        Inspect(collision, 1, 101);
+        NS_TEST_ASSERT_MSG_GT(collision->GetIorsCollisionBypass(), 0, "Pair fingerprint collision was not exercised");
+        NS_TEST_ASSERT_MSG_EQ(collision->m_iorsEntries.empty(), true, "Fingerprint bypass inserted half a binding pair");
+        NS_TEST_ASSERT_MSG_EQ(collision->m_iorsFingerprints.empty(), true, "Fingerprint bypass changed binding ownership");
+        Simulator::Destroy();
+    }
+};
+
 class RuntimeRegressionTestSuite : public TestSuite {
   public:
     RuntimeRegressionTestSuite() : TestSuite("consensus-runtime", Type::UNIT) {
@@ -218,6 +300,7 @@ class RuntimeRegressionTestSuite : public TestSuite {
         AddTestCase(new BidlReplayAdmissionTestCase(), TestCase::QUICK);
         AddTestCase(new RuntimeMessageTestCase(), TestCase::QUICK);
         AddTestCase(new RuntimeTransportTestCase(), TestCase::QUICK);
+        AddTestCase(new IorsBindingIsolationTestCase(), TestCase::QUICK);
     }
 };
 

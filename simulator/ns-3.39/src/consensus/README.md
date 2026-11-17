@@ -156,7 +156,10 @@ IORS configurations are in `examples/consensus/configs/baseline/`.
   fixed bounded wait; `3` uses a bounded RTT estimate. BIDL, Zyzzyva, and EZBFT
   candidates use both sequence-to-digest and digest-to-sequence bindings. BIDL
   client/request-to-sequence state is retained but does not trigger marking.
-  Conflicting packets are marked and forwarded without choosing a winner.
+  Both binding directions are checked before either is inserted. Conflicting
+  packets are marked and forwarded without choosing a winner or changing binding
+  state, including client/request state. Capacity and fingerprint bypasses do not
+  leave a partially inserted sequence/digest pair.
 - The terminal gate prefers the first unmarked candidate at each sequence that
   passes ordinary protocol verification. Its timeout releases the earliest
   marked candidate to the ordinary protocol path.

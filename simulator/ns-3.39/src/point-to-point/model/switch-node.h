@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <map>
 #include <tuple>
+#include <initializer_list>
 #include <ns3/node.h>
 #include <ns3/traced-callback.h>
 #include <ns3/nstime.h>
@@ -44,6 +45,7 @@ protected:
 	bool PowerEnabled;
 
 private:
+	friend class IorsBindingIsolationTestCase;
 	using IorsKey = std::tuple<uint8_t, uint64_t, uint64_t, uint32_t>;
 	struct IorsEntry { uint64_t value; Time expires; };
 	std::map<IorsKey, IorsEntry> m_iorsEntries;
@@ -68,7 +70,7 @@ private:
 	Time m_iorsFixedWait{MicroSeconds(10)};
 	Time m_iorsMaxWait{MicroSeconds(100)};
 	bool IorsInspect(Ptr<Packet> packet, const CustomHeader& header, uint32_t ingressPort);
-	bool IorsBind(const IorsKey& key, uint64_t value, bool& conflict);
+	bool IorsBind(std::initializer_list<std::pair<IorsKey, uint64_t>> bindings, bool& conflict);
 	void IorsForward(Ptr<Packet> packet, CustomHeader header);
 	int GetOutDev(Ptr<const Packet>, CustomHeader &ch);
 	void SendToDev(Ptr<Packet>p, CustomHeader &ch);
