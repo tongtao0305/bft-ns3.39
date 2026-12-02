@@ -1,5 +1,66 @@
 # Consensus experiment module
 
+`bidlCheckAfterFullExecution=true` waits for full speculative execution on a
+matching local branch. Missing or conflicting branches are exceptions: an
+ordering certificate permits canonical-content recovery without waiting for an
+impossible speculative completion. Executor gap repair remains enabled. The
+former absolute no-repair policy used by array 152 is no longer implemented by
+this option. Existing IORS candidate timeouts are unchanged. The default is
+`false`, which retains early local-content comparison.
+
+Recovery waits for the current ordinary execution task to finish and shares the
+same CPU resource queue. It does not globally invalidate unrelated execution
+callbacks. Certified canonical contents replace tentative slot and reverse-hash
+bindings directly, outside ordinary replay admission; unexecuted duplicate
+candidates at other positions are removed. This is an abstract transaction-order
+and service-time model, not an implementation of application-state snapshots or
+database rollback.
+
+### Compact execution evidence and offline analysis
+
+With `diagnosticEvents=false`, per-packet candidate/IORS events, per-transaction
+attack events, and per-replica transaction-finalization details are disabled.
+`transactionPathEvents=true` can independently retain path/finalization details.
+Counters remain available in `-candidate-summary.csv`, `-iors-summary.csv`, and
+the existing summary/manifest. Request submission/completion logs, runtime and
+replica progress, block phases, and repair message/byte aggregates are retained.
+
+`-bidl-block-stages.csv` contains one row per executor and certified block.
+The first quorum-certified order arrival snapshots completed, missing, verifying,
+and marked-pending slots before recovery can overwrite local candidates.
+`local_match_at_order` is 0 for incomplete contents, 1 for a matching aggregate
+digest, and 2 for a complete mismatching digest. These content states are not
+execution-result comparisons or mutually exclusive missing/pending categories.
+Normal execution start times use the modeled CPU-channel start, not task enqueue.
+Gap time is observed head-of-line waiting for an unavailable verified slot,
+including legitimate verification/IORS waits; compare against the baseline.
+
+Recovery slot counts distinguish already-executed positions repeated by recovery
+from positions first executed during recovery. They count node-by-sequence slots,
+not unique client requests. Completed counts and scheduled counts are separate;
+service consumption clips an unfinished task at observation end. The legacy
+`bidl_reexecuted_transactions` counter still means recovery-path volume, not
+actual repeated work. Unassigned normal completions outside certified blocks are
+reported separately by the analyzer. Ordered, matching, fully executed blocks
+are speculation hits; late completion alone does not prove fully serial execution.
+
+Run `python3 examples/consensus/analyze_bidl.py RUN_DIRECTORY --output NEW_DIRECTORY`
+to produce `throughput.csv`, `cohort-latency.csv`, `backlog-recovery.csv`, and a
+JSON summary. `--bin-ms 100`, `--cohort-ms 1000`, and `--deadline-ms 50 100` control
+offline grouping only. Latency cohorts follow submission time through cooldown;
+percentiles describe completed requests and are always accompanied by completion
+fractions and deadline censoring bounds. Throughput bins are left-closed and
+right-open except that the final observation endpoint is included. Backlog
+excludes terminal aborts. `--reference BASELINE_DIRECTORY --attack-stop-s SECONDS`
+reports sustained catch-up at the selected sampling resolution, requiring the
+same offered request schedule and a baseline covering the observation interval.
+No catch-up time is asserted if the final deficit remains. Old logs lacking the
+new block table can still provide request metrics, but cannot reconstruct
+speculative state at certificate arrival or genuine repeated work.
+
+Keep `bidlDenylistEnabled=false` for the recovery/IORS comparisons; client-blame
+and cross-view denylist experiments are separate studies.
+
 The module keeps the main responsibilities separate without giving every small class its own file.
 Resource behavior lives with `ConsensusEngine`, fault injection lives with `ConsensusTransport`,
 and RDMA workload replay lives with `ConsensusWorkloadProvider`. `ConsensusRunner` is the
@@ -333,3 +394,70 @@ each task verifies those fingerprints before starting.
 The configured observation window and congestion-control periods are unchanged.
 Do not infer algorithmic performance gains from runs using different observation
 windows, logging settings, load traces, or executable/library hashes.
+
+## Bounded runtime and 0–30G campaigns
+
+The maintained Hadoop matrix now has 63 tasks: nine comparison arms at
+0/5/10/15/20/25/30 Gbit/s per host. The empty flow-file entry is the zero-background
+control. Loads above 30G are excluded; 30G remains an overload boundary for the
+4:1 oversubscribed topology, not an uncongested baseline. Defaults reserve 12G
+per task, four concurrent tasks per worker, and a one-day wall limit. These are
+resource budgets, not measurements or guarantees of actual memory/time usage.
+
+Lossless egress uses physical ingress/headroom admission rather than the lossy
+per-egress dynamic threshold. Shared ingress capacity excludes reserved PFC
+headroom. Physical-buffer admission failures still drop packets, now emitting
+the normal QbbDrop trace; ordinary admission drops no longer print one flushed
+line per packet. Neither packet drops nor unfinished flows are hidden.
+PFC control frames also work on unnumbered layer-two switch ports; their source
+address no longer incorrectly indexes the switch's IPv4 interface table by the
+device number.
+
+RDMA has a shared per-NIC no-feedback watchdog. `rdmaRetransmitTimeoutUs=1000`
+sets the minimum timeout; retries back off up to 64 times that interval.
+`rdmaMaxTimeoutRetries=12` bounds retries without acknowledgement progress.
+Duplicate data generates an ACK, including after complete-message delivery.
+Simulation metadata tags distinguish successive QP generations sharing a port,
+so delayed feedback cannot acknowledge a different flow. This is NIC lifecycle
+metadata, not sender authentication or an additional IORS marking condition.
+Completed receive state stores only the last generation and byte count per key,
+not its payload. Retry exhaustion increments `rdma_failed_flows`, releases sender
+state, and does not invoke successful completion.
+
+`rdmaMaxActiveQueuePairs=4096` bounds active QPs per sending transport; excess
+messages wait and their queueing time remains part of background FCT.
+`rdmaMaxPendingSends=65536` bounds that waiting queue; overflow is an explicit
+failed flow, never a silent successful drop. These credit limits apply equally
+to all comparison arms and are recorded in run-config.json. Background-only
+messages retain header/byte-count receive state instead of buffering the entire
+payload. Ordinary consensus messages still retain their exact payload bytes.
+Only PowerTCP retains the per-packet RTT timestamp map it actually consumes.
+
+`rdmaLazyDcqcnTimers=true` coalesces empty alpha/decrease checks on the original
+time-slot phase, advances idle alpha decay arithmetically, and stops rate-increase
+timers at full recovery. Congestion-control interval parameters are unchanged.
+Set it to false to run the original periodic reference implementation. Regression
+tests compare the rate/alpha trajectories and check idle event-count reduction.
+Host scheduling skips all-paused priority groups and batches completed-QP vector
+compaction without reordering live flows or changing round-robin selection.
+
+Runtime checkpoints include `timeout_retransmissions` and `failed_rdma_flows`.
+Manifests distinguish consensus completion, background starts/completions, and
+failed RDMA flows. A run with incomplete background or failed flows is incomplete
+even when all consensus requests committed. Cancellation remains interrupted.
+Unacknowledged QPs or waiting messages cancelled at the observation boundary are
+also counted as failed flows; application delivery alone cannot hide a stuck
+sender. Explicit user interruption is still reported as interrupted.
+
+Run the sampled integration matrix from the ns-3 root:
+
+```sh
+python3 examples/consensus/validate-runtime.py --binary /path/to/bidl-experiment --output /new/output/directory
+```
+
+It checks all 63 arms with 1,500 overlapping consensus requests and the first
+5,000 original background flows per nonzero load, including replica completion,
+background completion, live QPs/timers, peak RSS, and console size. This is not a
+full-load result. Add `--full --timeout 86400` to retain the entire 150,000-request,
+original-trace workload; full results must pass separately before claiming the
+complete campaign succeeded. Existing campaign results must not be overwritten.

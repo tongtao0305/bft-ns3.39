@@ -24,6 +24,7 @@ namespace ns3 {
         ConsensusResourceModel();
 
         void SubmitCpuTask(Time serviceTime, Callback<void> completed);
+        Time GetNextCpuServiceStart();
         void SubmitStorageTask(Time serviceTime, Callback<void> completed);
         void Reset();
 

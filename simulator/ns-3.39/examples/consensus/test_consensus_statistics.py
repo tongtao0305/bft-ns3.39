@@ -167,9 +167,9 @@ class SlurmMatrixTest(unittest.TestCase):
     def matrix(self):
         return json.loads(self.slurm.DEFAULT_SPEC.read_text())
 
-    def test_default_matrix_is_ninety_paired_fixed_seed_bidl_tasks(self):
+    def test_default_matrix_is_sixty_three_paired_fixed_seed_bidl_tasks(self):
         tasks = list(self.slurm.expand(self.matrix()))
-        self.assertEqual(len(tasks), 90)
+        self.assertEqual(len(tasks), 63)
         groups = {}
         for name, parameters, axes, seed in tasks:
             self.assertEqual(seed, 1)
@@ -183,7 +183,7 @@ class SlurmMatrixTest(unittest.TestCase):
             self.assertEqual(float(parameters['simulationTime']), 20)
             groups.setdefault(name, []).append(axes['flowFile'])
         self.assertEqual(len(groups), 9)
-        self.assertTrue(all(len(values) == 10 for values in groups.values()))
+        self.assertTrue(all(len(values) == 7 and values[0] == '' for values in groups.values()))
         self.assertEqual(len({tuple(values) for values in groups.values()}), 1)
 
     def test_cc_arms_change_only_algorithm_and_label(self):
@@ -216,10 +216,10 @@ class SlurmMatrixTest(unittest.TestCase):
 
     def test_cli_filters_preserve_pairing_and_source_matrix(self):
         source = self.matrix()
-        selected = self.slurm.select_matrix(source, ['bidl-attack-dcqcn', 'bidl-attack-iors-dcqcn'], [0, 5, 25, 50])
+        selected = self.slurm.select_matrix(source, ['bidl-attack-dcqcn', 'bidl-attack-iors-dcqcn'], [0, 5, 25, 30])
         tasks = list(self.slurm.expand(selected))
         self.assertEqual(len(tasks), 8)
-        self.assertEqual(len(source['axes']['flowFile']), 10)
+        self.assertEqual(len(source['axes']['flowFile']), 7)
         self.assertEqual(len(source['cases']), 9)
         self.assertEqual(tasks[0][1]['flowFile'], '')
         with self.assertRaises(ValueError):

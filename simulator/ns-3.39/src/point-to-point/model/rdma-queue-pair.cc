@@ -9,6 +9,18 @@
 
 namespace ns3 {
 
+NS_OBJECT_ENSURE_REGISTERED(RdmaFlowIdTag);
+
+TypeId RdmaFlowIdTag::GetTypeId() {
+	static TypeId tid = TypeId("ns3::RdmaFlowIdTag").SetParent<Tag>().AddConstructor<RdmaFlowIdTag>();
+	return tid;
+}
+TypeId RdmaFlowIdTag::GetInstanceTypeId() const { return GetTypeId(); }
+uint32_t RdmaFlowIdTag::GetSerializedSize() const { return 8; }
+void RdmaFlowIdTag::Serialize(TagBuffer buffer) const { buffer.WriteU64(flowId); }
+void RdmaFlowIdTag::Deserialize(TagBuffer buffer) { flowId = buffer.ReadU64(); }
+void RdmaFlowIdTag::Print(std::ostream& stream) const { stream << flowId; }
+
 /**************************
  * RdmaQueuePair
  *************************/
@@ -232,6 +244,7 @@ Ptr<RdmaQueuePair> RdmaQueuePairGroup::operator[](uint32_t idx) {
 
 void RdmaQueuePairGroup::AddQp(Ptr<RdmaQueuePair> qp) {
 	m_qps.push_back(qp);
+	m_priorityMask |= uint32_t(1) << qp->m_pg;
 }
 
 #if 0
@@ -242,6 +255,7 @@ void RdmaQueuePairGroup::AddRxQp(Ptr<RdmaRxQueuePair> rxQp) {
 
 void RdmaQueuePairGroup::Clear(void) {
 	m_qps.clear();
+	m_priorityMask = 0;
 }
 
 }

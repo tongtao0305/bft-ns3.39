@@ -268,6 +268,8 @@ namespace ns3 {
             Config::SetDefault("ns3::QbbNetDevice::QcnEnabled", BooleanValue(config.qbbQcnEnabled));
             Config::SetDefault("ns3::QbbNetDevice::QbbEnabled", BooleanValue(config.qbbPfcEnabled));
             RdmaEgressQueue::ack_q_idx = config.ackHighPriority ? 0 : 3;
+            Config::SetDefault("ns3::RdmaConsensusTransport::MaxActiveQueuePairs", UintegerValue(config.rdmaMaxActiveQueuePairs));
+            Config::SetDefault("ns3::RdmaConsensusTransport::MaxPendingSends", UintegerValue(config.rdmaMaxPendingSends));
             IntHop::multi = config.intMulti;
             IntHeader::mode = config.rdmaCcMode == 3    ? IntHeader::NORMAL
                               : config.rdmaCcMode == 7  ? IntHeader::TS
@@ -289,6 +291,9 @@ namespace ns3 {
             hardware->SetAttribute("ClampTargetRate", BooleanValue(config.rdmaClampTargetRate));
             hardware->SetAttribute("AlphaResumInterval", DoubleValue(config.rdmaAlphaResumeInterval));
             hardware->SetAttribute("RPTimer", DoubleValue(config.rdmaRpTimer));
+            hardware->SetAttribute("LazyDcqcnTimers", BooleanValue(config.rdmaLazyDcqcnTimers));
+            hardware->SetAttribute("RetransmitTimeout", TimeValue(MicroSeconds(config.rdmaRetransmitTimeoutUs)));
+            hardware->SetAttribute("MaxTimeoutRetries", UintegerValue(config.rdmaMaxTimeoutRetries));
             hardware->SetAttribute("FastRecoveryTimes", UintegerValue(config.rdmaFastRecoveryTimes));
             hardware->SetAttribute("EwmaGain", DoubleValue(config.rdmaEwmaGain));
             hardware->SetAttribute("RateAI", DataRateValue(DataRate(config.rdmaRateAi)));
@@ -529,6 +534,7 @@ namespace ns3 {
         switchNode->m_mmu->SetPortCount(switchNode->GetNDevices());
         switchNode->m_mmu->node_id = switchNode->GetId();
 
+        uint64_t totalHeadroom = 0;
         for (uint32_t device = 1; device < switchNode->GetNDevices(); ++device) {
             Ptr<QbbNetDevice> qbb = DynamicCast<QbbNetDevice>(switchNode->GetDevice(device));
             uint64_t rate = qbb ? qbb->GetDataRate().GetBitRate() : m_linkRate.GetBitRate();
@@ -558,7 +564,10 @@ namespace ns3 {
             uint64_t derivedHeadroom = rate * delay.GetNanoSeconds() * 3 / 8000000000ULL;
             uint32_t headroom = m_headroomBytes == 0 ? static_cast<uint32_t>(std::max<uint64_t>(2048, derivedHeadroom)) : m_headroomBytes;
             switchNode->m_mmu->SetHeadroom(headroom, device, m_priorityGroup);
+            totalHeadroom += headroom;
         }
+        NS_ABORT_MSG_IF(totalHeadroom >= m_bufferBytes, "PFC headroom must leave space for the shared ingress pool");
+        switchNode->m_mmu->SetIngressPool(m_bufferBytes - totalHeadroom);
         AttachRuntimeHooks(switchNode);
     }
 
@@ -749,6 +758,7 @@ namespace ns3 {
         command.AddValue("zyzzyvaMaliciousReplicaIds", "Replica IDs permitted to equivocate and excluded from correct-replica agreement checks", zyzzyvaMaliciousReplicaIds);
         command.AddValue("bidlNativeSequencing", "Sequence at the current PBFT orderer leader; use ingress as gateway", bidlNativeSequencing);
         command.AddValue("bidlCompactOrderNotifications", "Send hashes normally and fetch full BIDL contents only on mismatch", bidlCompactOrderNotifications);
+        command.AddValue("bidlCheckAfterFullExecution", "Wait for matching speculative execution, allowing certified gap/conflict recovery", bidlCheckAfterFullExecution);
         command.AddValue("bidlAttackMode", "0=colluding client content; 1=unsigned sequence tampering", bidlAttackMode);
         command.AddValue("ezbftVariant", "0=original EZBFT, 1=research PBFT-confirmed variant", ezbftVariant);
         command.AddValue("ezbftEquivocationEnabled", "Inject conflicting EZBFT owner proposals", ezbftEquivocationEnabled);
@@ -780,6 +790,11 @@ namespace ns3 {
         command.AddValue("rdmaAlphaResumeInterval", "DCQCN alpha resume interval", rdmaAlphaResumeInterval);
         command.AddValue("rdmaRateDecreaseInterval", "DCQCN rate decrease interval", rdmaRateDecreaseInterval);
         command.AddValue("rdmaRpTimer", "DCQCN rate increase timer", rdmaRpTimer);
+        command.AddValue("rdmaLazyDcqcnTimers", "Coalesce idle DCQCN slots without changing configured intervals", rdmaLazyDcqcnTimers);
+        command.AddValue("rdmaRetransmitTimeoutUs", "Minimum RDMA no-feedback recovery timeout", rdmaRetransmitTimeoutUs);
+        command.AddValue("rdmaMaxTimeoutRetries", "Maximum RDMA timeout retries without ACK progress", rdmaMaxTimeoutRetries);
+        command.AddValue("rdmaMaxActiveQueuePairs", "Maximum active QPs per sending transport", rdmaMaxActiveQueuePairs);
+        command.AddValue("rdmaMaxPendingSends", "Maximum waiting messages per sending transport", rdmaMaxPendingSends);
         command.AddValue("rdmaEwmaGain", "DCQCN/DCTCP EWMA gain", rdmaEwmaGain);
         command.AddValue("rdmaTargetUtilization", "HPCC target utilization", rdmaTargetUtilization);
         command.AddValue("rdmaMinRate", "Minimum RDMA flow rate", rdmaMinRate);
@@ -882,7 +897,8 @@ namespace ns3 {
             switchPolicy.empty() || rdmaBackgroundPriorityGroup > 7 || rdmaLongFlowBytes == 0 || rdmaShortFlowBytes == 0 ||
             rdmaIncastFlowBytes == 0 || rdmaLongStartMs < 0.0 || rdmaShortStartMs < 0.0 || rdmaShortIntervalUs <= 0.0 ||
             rdmaIncastStartMs < 0.0 || rdmaIncastIntervalUs <= 0.0 || ecnKminBytes > ecnKmaxBytes || ecnPmax < 0.0 || ecnPmax > 1.0 ||
-            rdmaAlphaResumeInterval <= 0.0 || rdmaRateDecreaseInterval <= 0.0 || rdmaRpTimer <= 0.0 || rdmaEwmaGain < 0.0 ||
+            rdmaAlphaResumeInterval <= 0.0 || rdmaRateDecreaseInterval <= 0.0 || rdmaRpTimer <= 0.0 || rdmaRetransmitTimeoutUs < 1.0 ||
+            rdmaMaxActiveQueuePairs == 0 || rdmaMaxPendingSends == 0 || rdmaEwmaGain < 0.0 ||
             rdmaEwmaGain > 1.0 || rdmaTargetUtilization <= 0.0 || rdmaTargetUtilization > 1.0 || pintLogBase <= 1.0 ||
             pintProbability < 0.0 || pintProbability > 1.0 || linkErrorRate < 0.0 || linkErrorRate > 1.0 || messageDropProbability < 0.0 ||
             messageDropProbability > 1.0 || messageDelayUs < 0.0 || failureStartMs < 0.0 || failureStopMs < 0.0 ||
@@ -1079,6 +1095,7 @@ namespace ns3 {
         helper.SetBidlAttribute("FaultTolerance", UintegerValue(faultTolerance));
         helper.SetBidlAttribute("NativeSequencing", BooleanValue(bidlNativeSequencing));
         helper.SetBidlAttribute("CompactOrderNotifications", BooleanValue(bidlCompactOrderNotifications));
+        helper.SetBidlAttribute("CheckAfterFullExecution", BooleanValue(bidlCheckAfterFullExecution));
         helper.SetBidlAttribute("AttackMode", UintegerValue(bidlAttackMode));
         helper.SetBidlAttribute("SequencerTimeout", TimeValue(MilliSeconds(viewChangeTimeoutMs)));
         helper.SetBidlAttribute("BatchSize", UintegerValue(batchSize));
@@ -1201,6 +1218,7 @@ namespace ns3 {
                << "  \"zyzzyva_equivocation_start_sequence\": " << zyzzyvaEquivocationStartSequence << ",\n"
                << "  \"bidl_native_sequencing\": " << (bidlNativeSequencing ? "true" : "false") << ",\n"
                << "  \"bidl_compact_order_notifications\": " << (bidlCompactOrderNotifications ? "true" : "false") << ",\n"
+               << "  \"bidl_check_after_full_execution\": " << (bidlCheckAfterFullExecution ? "true" : "false") << ",\n"
                << "  \"bidl_attack_mode\": " << bidlAttackMode << ",\n"
                << "  \"iors_mode\": " << iorsMode << ",\n"
                << "  \"iors_detect_only\": " << (iorsDetectOnly ? "true" : "false") << ",\n"
@@ -1255,6 +1273,11 @@ namespace ns3 {
                << "  \"rdma_alpha_resume_interval\": " << rdmaAlphaResumeInterval << ",\n"
                << "  \"rdma_rate_decrease_interval\": " << rdmaRateDecreaseInterval << ",\n"
                << "  \"rdma_rp_timer\": " << rdmaRpTimer << ",\n"
+               << "  \"rdma_lazy_dcqcn_timers\": " << (rdmaLazyDcqcnTimers ? "true" : "false") << ",\n"
+               << "  \"rdma_retransmit_timeout_us\": " << rdmaRetransmitTimeoutUs << ",\n"
+               << "  \"rdma_max_timeout_retries\": " << rdmaMaxTimeoutRetries << ",\n"
+               << "  \"rdma_max_active_queue_pairs\": " << rdmaMaxActiveQueuePairs << ",\n"
+               << "  \"rdma_max_pending_sends\": " << rdmaMaxPendingSends << ",\n"
                << "  \"rdma_ewma_gain\": " << rdmaEwmaGain << ",\n"
                << "  \"rdma_target_utilization\": " << rdmaTargetUtilization << ",\n"
                << "  \"rdma_min_rate\": \"" << EscapeJson(rdmaMinRate) << "\",\n"
@@ -2181,7 +2204,7 @@ namespace ns3 {
         m_runtimeStream.open(prefix + "-runtime.csv");
         m_replicaCommitStream.open(prefix + "-replica-progress.csv");
         if (!m_runtimeStream || !m_replicaCommitStream) throw std::runtime_error("cannot open runtime checkpoint output");
-        m_runtimeStream << "time_ns,wall_elapsed_s,events,active_qps,active_dcqcn_timers,completed_ack_cnp,completed_requests,background_completed,unmatched_feedback\n";
+        m_runtimeStream << "time_ns,wall_elapsed_s,events,active_qps,active_dcqcn_timers,completed_ack_cnp,completed_requests,background_completed,unmatched_feedback,timeout_retransmissions,failed_rdma_flows\n";
         m_replicaCommitStream << "time_ns,node_id,committed_transactions,committed_blocks\n";
         m_runtimeEvent = Simulator::Schedule(MilliSeconds(100), &ConsensusStatistics::SampleRuntime, this);
         m_bidlAttackEventStream.open(prefix + "-bidl-attack-events.csv", std::ios::out | std::ios::trunc);
@@ -2209,6 +2232,7 @@ namespace ns3 {
     }
 
     void ConsensusStatistics::RecordCandidateEvent(const CandidateEventSample& event) {
+        if (!m_diagnosticEvents) return;
         if (m_candidateEventStream.is_open()) {
             m_candidateEventStream << "2," << event.time.GetMicroSeconds() << ',' << static_cast<uint32_t>(event.phase) << ','
                 << event.senderId << ',' << event.receiverId << ',' << event.type << ',' << event.view << ','
@@ -2352,7 +2376,8 @@ namespace ns3 {
 
     void ConsensusStatistics::OnIorsConflict(uint32_t switchId, uint8_t protocol, uint32_t senderId, uint64_t epoch,
                                                uint64_t instance, uint64_t digest, uint8_t evidence, Time time) {
-        m_iorsEvents.push_back({switchId, protocol, senderId, epoch, instance, digest, evidence, time});
+        ++m_iorsCounts[{switchId, protocol, senderId, evidence}];
+        if (m_diagnosticEvents) m_iorsEvents.push_back({switchId, protocol, senderId, epoch, instance, digest, evidence, time});
     }
 
     uint64_t ConsensusStatistics::GetCompletedRequests() const {
@@ -2487,6 +2512,41 @@ namespace ns3 {
             m_bidlReexecutionEventStream.close();
         }
         config.WriteJson(outputPrefix + "-config.json");
+
+        std::ofstream blockStages(outputPrefix + "-bidl-block-stages.csv");
+        std::ofstream candidateCounts(outputPrefix + "-candidate-summary.csv");
+        std::ofstream iorsCounts(outputPrefix + "-iors-summary.csv");
+        if (!blockStages || !candidateCounts || !iorsCounts) throw std::runtime_error("cannot open compact BIDL statistics");
+        blockStages << "node_id,block_id,view,transactions,ordered_ns,executed_at_order,missing_at_order,verifying_at_order,marked_at_order,local_match_at_order,normal_started,normal_start_ns,normal_finish_ns,normal_completed_slots,normal_service_ns,normal_inflight_service_ns,gap_blocked_ns,recovery_scheduled,recovery_queue_ns,recovery_start_ns,recovery_finish_ns,recovery_service_ns,recovery_consumed_service_ns,recovery_repeated_slots,recovery_first_slots,recovery_scheduled_repeated_slots,recovery_scheduled_first_slots,committed,commit_ns,observation_end_ns\n";
+        for (const auto& application : m_bidlApplications) {
+            if (!application->IsExecutor()) continue;
+            for (const auto& [blockId, block] : application->GetBlockStates()) {
+                Time consumed;
+                if (block.reexecutionScheduled && Simulator::Now() > block.recoveryServiceStart)
+                    consumed = std::min(block.recoveryService, Simulator::Now() - block.recoveryServiceStart);
+                blockStages << application->GetNodeId() << ',' << blockId << ',' << block.orderView << ',' << block.transactionCount
+                    << ',' << block.orderedAt.GetNanoSeconds() << ',' << block.executedAtOrder << ',' << block.missingAtOrder
+                    << ',' << block.verifyingAtOrder << ',' << block.markedAtOrder << ',' << block.localMatchAtOrder
+                    << ',' << block.speculativeStarted << ',' << block.speculativeStart.GetNanoSeconds()
+                    << ',' << block.speculativeFinish.GetNanoSeconds() << ',' << block.normalCompleted
+                    << ',' << block.normalService.GetNanoSeconds() << ',' << application->GetInflightExecutionService(blockId, Simulator::Now()).GetNanoSeconds()
+                    << ',' << application->GetGapBlockedTime(blockId, Simulator::Now()).GetNanoSeconds()
+                    << ',' << block.reexecutionScheduled << ',' << block.reexecutionStartedAt.GetNanoSeconds()
+                    << ',' << block.recoveryServiceStart.GetNanoSeconds() << ',' << block.recoveryFinishedAt.GetNanoSeconds()
+                    << ',' << block.recoveryService.GetNanoSeconds() << ',' << consumed.GetNanoSeconds()
+                    << ',' << block.recoveryRepeated << ',' << block.recoveryFirst
+                    << ',' << block.recoveryScheduledRepeated << ',' << block.recoveryScheduledFirst
+                    << ',' << block.committed << ',' << block.committedAt.GetNanoSeconds() << ',' << Simulator::Now().GetNanoSeconds() << '\n';
+            }
+        }
+        candidateCounts << "sender_id,receiver_id,type,phase,marked,count\n";
+        for (const auto& [key, count] : m_candidateCounts)
+            candidateCounts << std::get<0>(key) << ',' << std::get<1>(key) << ',' << std::get<2>(key) << ','
+                << static_cast<uint32_t>(std::get<3>(key)) << ',' << static_cast<uint32_t>(std::get<4>(key)) << ',' << count << '\n';
+        iorsCounts << "switch_id,protocol,sender_id,evidence,count\n";
+        for (const auto& [key, count] : m_iorsCounts)
+            iorsCounts << std::get<0>(key) << ',' << static_cast<uint32_t>(std::get<1>(key)) << ',' << std::get<2>(key)
+                << ',' << static_cast<uint32_t>(std::get<3>(key)) << ',' << count << '\n';
 
         std::ofstream summary(outputPrefix + "-summary.csv");
         std::ofstream latency(outputPrefix + "-latency.csv");
@@ -2849,6 +2909,7 @@ namespace ns3 {
 
     void ConsensusStatistics::OnCandidate(uint32_t senderId, uint32_t receiverId, uint16_t type, uint64_t view,
                                           uint64_t instanceId, uint64_t digest, uint32_t clientId, uint64_t requestId, uint8_t phase, uint8_t marked) {
+        ++m_candidateCounts[{senderId, receiverId, type, phase, marked}];
         CandidateEventSample event{Simulator::Now(), senderId, receiverId, type, view, instanceId, digest,
                                    clientId, requestId, phase, marked};
         if (type == 30) {
@@ -3065,7 +3126,7 @@ namespace ns3 {
         if (!IsMeasuring()) {
             return;
         }
-        if (m_bidlAttackEventStream.is_open())
+        if (m_diagnosticEvents && m_bidlAttackEventStream.is_open())
             m_bidlAttackEventStream << Simulator::Now().GetMicroSeconds() << ',' << nodeId << ',' << sequence << ','
                                     << messages << ',' << bytes << '\n';
         ++m_bidlForgedTransactions;
@@ -3108,7 +3169,7 @@ namespace ns3 {
 
     void ConsensusStatistics::OnTransactionFinalized(uint32_t node, uint64_t sequence, uint64_t block,
                                                      uint32_t client, uint64_t request, uint32_t transactions) {
-        if (m_finalizedStream.is_open()) m_finalizedStream << Simulator::Now().GetNanoSeconds() << ',' << node << ','
+        if ((m_diagnosticEvents || m_transactionPathEvents) && m_finalizedStream.is_open()) m_finalizedStream << Simulator::Now().GetNanoSeconds() << ',' << node << ','
             << sequence << ',' << block << ',' << client << ',' << request << ',' << transactions << '\n';
     }
 
@@ -3129,17 +3190,34 @@ namespace ns3 {
         m_replicaBacklogEvent = Simulator::Schedule(MilliSeconds(10), &ConsensusStatistics::SampleReplicaBacklog, this);
     }
 
+    uint64_t ConsensusStatistics::GetBackgroundStarted() const {
+        uint64_t count = 0;
+        for (const auto& aggregate : m_backgroundAggregates) count += aggregate.started;
+        return count;
+    }
+
+    uint64_t ConsensusStatistics::GetRdmaFailures() const {
+        uint64_t count = 0;
+        for (auto node = NodeList::Begin(); node != NodeList::End(); ++node) {
+            auto driver = (*node)->GetObject<RdmaDriver>();
+            if (driver && driver->m_rdma) count += driver->m_rdma->m_failedQueuePairs;
+        }
+        return count;
+    }
+
     void ConsensusStatistics::FlushRuntimeCheckpoint() const {
         uint64_t active = 0;
         uint64_t timers = 0;
         uint64_t completedCnp = 0;
         uint64_t unmatched = 0;
+        uint64_t retransmissions = 0;
         for (auto node = NodeList::Begin(); node != NodeList::End(); ++node) {
             auto driver = (*node)->GetObject<RdmaDriver>();
             if (!driver || !driver->m_rdma) continue;
             active += driver->m_rdma->m_qpMap.size();
             completedCnp += driver->m_rdma->m_completedAckCnpCount;
             unmatched += driver->m_rdma->m_unmatchedFeedbackCount;
+            retransmissions += driver->m_rdma->m_timeoutRetransmissions;
             for (const auto& [key, queuePair] : driver->m_rdma->m_qpMap) {
                 timers += !queuePair->mlx.m_eventUpdateAlpha.IsExpired();
                 timers += !queuePair->mlx.m_eventDecreaseRate.IsExpired();
@@ -3150,7 +3228,7 @@ namespace ns3 {
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_runtimeStarted).count();
             m_runtimeStream << Simulator::Now().GetNanoSeconds() << ',' << elapsed << ',' << Simulator::GetEventCount()
                 << ',' << active << ',' << timers << ',' << completedCnp << ',' << m_completedRequests << ','
-                << m_backgroundCompletedCount << ',' << unmatched << '\n';
+                << m_backgroundCompletedCount << ',' << unmatched << ',' << retransmissions << ',' << GetRdmaFailures() << '\n';
             m_runtimeStream.flush();
         }
         if (m_replicaCommitStream.is_open()) {

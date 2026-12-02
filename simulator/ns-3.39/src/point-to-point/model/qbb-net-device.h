@@ -69,6 +69,7 @@ public:
 	Ptr<QbbNetDevice> qb_dev;
 	bool dummy_paused[8];
 	uint64_t hostDequeueIndex;
+	uint32_t m_completedSinceCompact{0};
 };
 
 /**

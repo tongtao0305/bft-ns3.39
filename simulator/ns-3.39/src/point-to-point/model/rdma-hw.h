@@ -43,6 +43,12 @@ public:
 	std::unordered_map<uint64_t, Ptr<RdmaQueuePair> > m_qpMap; // mapping from uint64_t to qp
 	std::unordered_set<uint64_t> m_cancelledQpKeys;
 	std::unordered_map<uint64_t, Ptr<RdmaRxQueuePair> > m_rxQpMap; // mapping from uint64_t to rx qp
+	std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> m_completedRx;
+	Time m_retransmitTimeout{MilliSeconds(1)};
+	uint32_t m_maxTimeoutRetries{12};
+	EventId m_retransmitEvent;
+	void CheckRetransmitTimeouts();
+	void FailQueuePair(Ptr<RdmaQueuePair> qp);
 	std::unordered_map<uint32_t, std::vector<int> > m_rtTable; // map from ip address (u32) to possible ECMP port (index of dev)
 
 	// qp complete callback
@@ -83,6 +89,8 @@ public:
 	void DoDispose() override;
 	uint64_t m_completedAckCnpCount{0};
 	uint64_t m_unmatchedFeedbackCount{0};
+	uint64_t m_timeoutRetransmissions{0};
+	uint64_t m_failedQueuePairs{0};
 	void SetLinkDown(Ptr<QbbNetDevice> dev);
 
 	// call this function after the NIC is setup
@@ -100,6 +108,8 @@ public:
 	double m_g; //feedback weight
 	double m_rateOnFirstCNP; // the fraction of line rate to set on first CNP
 	bool m_EcnClampTgtRate;
+	bool m_lazyDcqcnTimers{true};
+	void AdvanceIdleAlpha(Ptr<RdmaQueuePair> qp);
 	double m_rpgTimeReset;
 	double m_rateDecreaseInterval;
 	uint32_t m_rpgThreshold;

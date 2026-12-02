@@ -13,6 +13,7 @@
 #include "qbb-header.h"
 #include "cn-header.h"
 #include "ns3/unsched-tag.h"
+#include <cmath>
 
 namespace ns3 {
 
@@ -20,6 +21,12 @@ TypeId RdmaHw::GetTypeId (void)
 {
 	static TypeId tid = TypeId ("ns3::RdmaHw")
 	                    .SetParent<Object> ()
+	                    .AddAttribute("LazyDcqcnTimers", "Skip idle DCQCN checks while retaining their original slot phase.",
+	                                  BooleanValue(true), MakeBooleanAccessor(&RdmaHw::m_lazyDcqcnTimers), MakeBooleanChecker())
+	                    .AddAttribute("RetransmitTimeout", "Minimum no-feedback timeout; retried with bounded exponential backoff.",
+	                                  TimeValue(MilliSeconds(1)), MakeTimeAccessor(&RdmaHw::m_retransmitTimeout), MakeTimeChecker(MicroSeconds(1)))
+	                    .AddAttribute("MaxTimeoutRetries", "Maximum timeout recoveries without acknowledgement progress.",
+	                                  UintegerValue(12), MakeUintegerAccessor(&RdmaHw::m_maxTimeoutRetries), MakeUintegerChecker<uint32_t>())
 	                    .AddAttribute("MinRate",
 	                                  "Minimum rate of a throttled flow",
 	                                  DataRateValue(DataRate("100Mb/s")),
@@ -237,6 +244,9 @@ void RdmaHw::AddQueuePair(Ptr<Packet> payload, uint16_t pg, Ipv4Address sip, Ipv
 	qp->SetVarWin(m_var_win);
 	qp->SetAppNotifyCallback(notifyAppFinish);
 	qp->stopTime = stopTime;
+	static uint64_t nextFlowId = 0;
+	qp->m_flowId = ++nextFlowId;
+	qp->m_lastProgress = Simulator::Now();
 
 	if (stopTime == Simulator::GetMaximumSimulationTime()-MicroSeconds(1)){
 		qp->incastFlow = 1;
@@ -326,6 +336,9 @@ uint32_t RdmaHw::GetNicIdxOfRxQp(Ptr<RdmaRxQueuePair> q) {
 }
 void RdmaHw::DeleteRxQp(uint32_t dip, uint16_t pg, uint16_t dport) {
 	uint64_t key = ((uint64_t)dip << 32) | ((uint64_t)pg << 16) | (uint64_t)dport;
+	auto found = m_rxQpMap.find(key);
+	if (found != m_rxQpMap.end() && found->second->m_flowId != 0)
+		m_completedRx[key] = {found->second->m_flowId, found->second->ReceiverNextExpectedSeq};
 	m_rxQpMap.erase(key);
 }
 
@@ -339,7 +352,26 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch) {
 	uint32_t payload_size = p->GetSize() - header_size;
 
 	// TODO find corresponding rx queue pair
-	Ptr<RdmaRxQueuePair> rxQp = GetRxQp(ch.dip, ch.sip, ch.udp.dport, ch.udp.sport, ch.udp.pg, true);
+	RdmaFlowIdTag flowTag;
+	p->PeekPacketTag(flowTag);
+	uint64_t rxKey = ((uint64_t)ch.sip << 32) | ((uint64_t)ch.udp.pg << 16) | ch.udp.sport;
+	auto completed = m_completedRx.find(rxKey);
+	Ptr<RdmaRxQueuePair> rxQp;
+	bool duplicateComplete = false;
+	if (flowTag.flowId != 0 && completed != m_completedRx.end() && flowTag.flowId <= completed->second.first) {
+		if (flowTag.flowId != completed->second.first) return 0;
+		rxQp = CreateObject<RdmaRxQueuePair>();
+		rxQp->sip = ch.dip;
+		rxQp->dip = ch.sip;
+		rxQp->sport = ch.udp.dport;
+		rxQp->dport = ch.udp.sport;
+		rxQp->ReceiverNextExpectedSeq = completed->second.second;
+		duplicateComplete = true;
+	} else {
+		rxQp = GetRxQp(ch.dip, ch.sip, ch.udp.dport, ch.udp.sport, ch.udp.pg, true);
+		if (flowTag.flowId != 0 && rxQp->m_flowId != 0 && rxQp->m_flowId != flowTag.flowId) return 0;
+		rxQp->m_flowId = flowTag.flowId;
+	}
 	if (ecnbits != 0) {
 		rxQp->m_ecn_source.ecnbits |= ecnbits;
 		rxQp->m_ecn_source.qfb++;
@@ -347,13 +379,13 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch) {
 	rxQp->m_ecn_source.total++;
 	rxQp->m_milestone_rx = m_ack_interval;
 
-	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
+	int x = duplicateComplete ? 3 : ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
 	auto app = m_appReceiveCallbacks.find(ch.udp.dport);
 	if ((x == 1 || x == 5) && app != m_appReceiveCallbacks.end()) {
 		Ptr<Packet> payload = p->CreateFragment(header_size, payload_size);
 		app->second(ch.sip, ch.udp.sport, ch.udp.pg, ch.udp.seq, payload);
 	}
-	if (x == 1 || x == 2) { //generate ACK or NACK
+	if (x == 1 || x == 2 || x == 3) { //generate ACK or NACK
 		qbbHeader seqh;
 		seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
 		seqh.SetPG(ch.udp.pg);
@@ -364,12 +396,13 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch) {
 			seqh.SetCnp();
 
 		Ptr<Packet> newp = Create<Packet>(std::max(60 - 14 - 20 - (int)seqh.GetSerializedSize(), 0));
+		if (flowTag.flowId != 0) newp->AddPacketTag(flowTag);
 		newp->AddHeader(seqh);
 
 		Ipv4Header head;	// Prepare IPv4 header
 		head.SetDestination(Ipv4Address(ch.sip));
 		head.SetSource(Ipv4Address(ch.dip));
-		head.SetProtocol(x == 1 ? 0xFC : 0xFD); //ack=0xFC nack=0xFD
+		head.SetProtocol(x == 2 ? 0xFD : 0xFC); //ack=0xFC nack=0xFD
 		head.SetTtl(64);
 		head.SetPayloadSize(newp->GetSize());
 		head.SetIdentification(rxQp->m_ipid++);
@@ -403,6 +436,11 @@ int RdmaHw::ReceiveCnp(Ptr<Packet> p, CustomHeader &ch) {
 	// get qp
 	Ptr<RdmaQueuePair> qp = GetQp(ch.sip, udpport, qIndex);
 	if (qp == NULL) {
+		++m_unmatchedFeedbackCount;
+		return 0;
+	}
+	RdmaFlowIdTag flowTag;
+	if (p->PeekPacketTag(flowTag) && flowTag.flowId != qp->m_flowId) {
 		++m_unmatchedFeedbackCount;
 		return 0;
 	}
@@ -442,17 +480,28 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch) {
 		++m_unmatchedFeedbackCount;
 		return 0;
 	}
+	RdmaFlowIdTag flowTag;
+	if (p->PeekPacketTag(flowTag) && flowTag.flowId != qp->m_flowId) {
+		++m_unmatchedFeedbackCount;
+		return 0;
+	}
 
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
 	if (m_ack_interval == 0)
 		std::cout << "ERROR: shouldn't receive ack\n";
 	else {
+		uint64_t previousAck = qp->snd_una;
 		if (!m_backto0) {
 			qp->Acknowledge(seq);
 		} else {
 			uint32_t goback_seq = seq / m_chunk * m_chunk;
 			qp->Acknowledge(goback_seq);
+		}
+		if (qp->snd_una > previousAck) {
+			qp->m_lastProgress = Simulator::Now();
+			qp->m_timeoutRetries = 0;
+			if (PowerTCPEnabled) qp->rates.erase(qp->rates.begin(), qp->rates.lower_bound(qp->snd_una));
 		}
 		if (qp->IsFinished()) {
 			if (cnp) ++m_completedAckCnpCount;
@@ -555,7 +604,9 @@ void RdmaHw::QpComplete(Ptr<RdmaQueuePair> qp) {
 
 	if (!qp->m_notifyAppFinish.IsNull()) qp->m_notifyAppFinish();
 	qp->m_notifyAppFinish = Callback<void>();
+	qp->m_notifyAppFailure = Callback<void>();
 	qp->m_applicationPayload = nullptr;
+	qp->rates.clear();
 
 	// delete the qp
 	DeleteQueuePair(qp);
@@ -568,29 +619,76 @@ bool RdmaHw::IsQpPortAvailable(uint32_t remote, uint16_t port, uint16_t priority
 
 void RdmaHw::CancelQueuePair(Ptr<RdmaQueuePair> qp, bool retirePort) {
 	if (!qp) return;
+	if (!qp->m_completed) {
+		auto route = m_rtTable.find(qp->dip.Get());
+		if (route != m_rtTable.end() && !route->second.empty()) {
+			uint32_t index = GetNicIdxOfQp(qp);
+			if (index < m_nic.size() && m_nic[index].dev) ++m_nic[index].dev->m_rdmaEQ->m_completedSinceCompact;
+		}
+	}
 	if (retirePort && !qp->m_completed)
 		m_cancelledQpKeys.insert(GetQpKey(qp->dip.Get(), qp->sport, qp->m_pg));
 	qp->m_completed = true;
-	Simulator::Cancel(qp->mlx.m_eventUpdateAlpha);
-	Simulator::Cancel(qp->mlx.m_eventDecreaseRate);
-	Simulator::Cancel(qp->mlx.m_rpTimer);
+	Simulator::Remove(qp->mlx.m_eventUpdateAlpha);
+	Simulator::Remove(qp->mlx.m_eventDecreaseRate);
+	Simulator::Remove(qp->mlx.m_rpTimer);
 	DeleteQueuePair(qp);
 }
 
 void RdmaHw::DoDispose() {
+	Simulator::Remove(m_retransmitEvent);
 	while (!m_qpMap.empty()) {
 		auto qp = m_qpMap.begin()->second;
 		CancelQueuePair(qp);
 		qp->m_notifyAppFinish = Callback<void>();
+		qp->m_notifyAppFailure = Callback<void>();
 		qp->m_applicationPayload = nullptr;
 	}
 	m_rxQpMap.clear();
+	m_completedRx.clear();
 	m_cancelledQpKeys.clear();
 	m_appReceiveCallbacks.clear();
 	m_qpCompleteCallback = QpCompleteCallback();
 	m_nic.clear();
 	m_node = nullptr;
 	Object::DoDispose();
+}
+
+void RdmaHw::FailQueuePair(Ptr<RdmaQueuePair> qp) {
+	if (!qp || qp->m_completed) return;
+	++m_failedQueuePairs;
+	CancelQueuePair(qp);
+	auto callback = qp->m_notifyAppFailure;
+	qp->m_notifyAppFailure = Callback<void>();
+	qp->m_notifyAppFinish = Callback<void>();
+	qp->m_applicationPayload = nullptr;
+	qp->rates.clear();
+	if (!callback.IsNull()) callback();
+	m_nic[GetNicIdxOfQp(qp)].dev->TriggerTransmit();
+}
+
+void RdmaHw::CheckRetransmitTimeouts() {
+	std::vector<Ptr<RdmaQueuePair>> expired;
+	for (const auto& entry : m_qpMap) {
+		auto qp = entry.second;
+		if (qp->m_completed || qp->snd_nxt == qp->snd_una) continue;
+		Time timeout = m_retransmitTimeout * (uint64_t(1) << std::min(qp->m_timeoutRetries, uint32_t(6)));
+		if (Simulator::Now() - std::max(qp->m_lastProgress, qp->m_lastTransmission) >= timeout) expired.push_back(qp);
+	}
+	for (auto qp : expired) {
+		if (qp->m_timeoutRetries >= m_maxTimeoutRetries) {
+			FailQueuePair(qp);
+			continue;
+		}
+		++qp->m_timeoutRetries;
+		++m_timeoutRetransmissions;
+		RecoverQueue(qp);
+		qp->m_nextAvail = Simulator::Now();
+		qp->m_lastTransmission = Simulator::Now();
+		m_nic[GetNicIdxOfQp(qp)].dev->TriggerTransmit();
+	}
+	if (!m_qpMap.empty() && !m_retransmitEvent.IsRunning())
+		m_retransmitEvent = Simulator::Schedule(m_retransmitTimeout, &RdmaHw::CheckRetransmitTimeouts, this);
 }
 
 void RdmaHw::SetLinkDown(Ptr<QbbNetDevice> dev) {
@@ -647,6 +745,9 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp) {
 		unschedtag.SetValue(0);
 	}
 	p->AddPacketTag(unschedtag);
+	RdmaFlowIdTag flowTag;
+	flowTag.flowId = qp->m_flowId;
+	p->AddPacketTag(flowTag);
 	// add SeqTsHeader
 	SeqTsHeader seqTs;
 	seqTs.SetSeq (qp->snd_nxt);
@@ -685,7 +786,9 @@ void RdmaHw::PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap)
 //	SeqTsHeader seqTs;
 //	pkt->PeekHeader(seqTs);
 	uint32_t seq = qp->snd_nxt;
-	qp->rates[qp->snd_nxt] = Simulator::Now().GetNanoSeconds();
+	if (PowerTCPEnabled) qp->rates[qp->snd_nxt] = Simulator::Now().GetNanoSeconds();
+	qp->m_lastTransmission = Simulator::Now();
+	if (!m_retransmitEvent.IsRunning()) m_retransmitEvent = Simulator::Schedule(m_retransmitTimeout, &RdmaHw::CheckRetransmitTimeouts, this);
 	UpdateNextAvail(qp, interframeGap, pkt->GetSize());
 
 }
@@ -731,15 +834,28 @@ void RdmaHw::UpdateAlphaMlx(Ptr<RdmaQueuePair> q) {
 	//printf("%.6lf\n", q->mlx.m_alpha);
 #endif
 	q->mlx.m_alpha_cnp_arrived = false; // clear the CNP_arrived bit
-	ScheduleUpdateAlphaMlx(q);
+	q->mlx.m_nextAlphaUpdate = Simulator::Now() + MicroSeconds(m_alpha_resume_interval);
+	if (!m_lazyDcqcnTimers) ScheduleUpdateAlphaMlx(q);
+}
+void RdmaHw::AdvanceIdleAlpha(Ptr<RdmaQueuePair> qp) {
+	if (!m_lazyDcqcnTimers || qp->mlx.m_eventUpdateAlpha.IsRunning() || qp->mlx.m_nextAlphaUpdate.IsZero()) return;
+	Time interval = MicroSeconds(m_alpha_resume_interval);
+	if (qp->mlx.m_nextAlphaUpdate <= Simulator::Now()) {
+		uint64_t slots = (Simulator::Now() - qp->mlx.m_nextAlphaUpdate).GetTimeStep() / interval.GetTimeStep() + 1;
+		qp->mlx.m_alpha *= std::pow(1 - m_g, slots);
+		qp->mlx.m_nextAlphaUpdate += interval * slots;
+	}
 }
 void RdmaHw::ScheduleUpdateAlphaMlx(Ptr<RdmaQueuePair> q) {
 	if (q->IsFinished()) return;
-	q->mlx.m_eventUpdateAlpha = Simulator::Schedule(MicroSeconds(m_alpha_resume_interval), &RdmaHw::UpdateAlphaMlx, this, q);
+	if (!m_lazyDcqcnTimers || q->mlx.m_nextAlphaUpdate.IsZero())
+		q->mlx.m_nextAlphaUpdate = Simulator::Now() + MicroSeconds(m_alpha_resume_interval);
+	q->mlx.m_eventUpdateAlpha = Simulator::Schedule(q->mlx.m_nextAlphaUpdate - Simulator::Now(), &RdmaHw::UpdateAlphaMlx, this, q);
 }
 
 void RdmaHw::cnp_received_mlx(Ptr<RdmaQueuePair> q) {
 	if (!q || q->IsFinished()) return;
+	AdvanceIdleAlpha(q);
 	q->mlx.m_alpha_cnp_arrived = true; // set CNP_arrived bit for alpha update
 	q->mlx.m_decrease_cnp_arrived = true; // set CNP_arrived bit for rate decrease
 	if (q->mlx.m_first_cnp) {
@@ -753,12 +869,17 @@ void RdmaHw::cnp_received_mlx(Ptr<RdmaQueuePair> q) {
 		// set rate on first CNP
 		q->mlx.m_targetRate = q->m_rate = m_rateOnFirstCNP * q->m_rate;
 		q->mlx.m_first_cnp = false;
+	} else if (m_lazyDcqcnTimers) {
+		if (q->mlx.m_eventUpdateAlpha.IsExpired()) ScheduleUpdateAlphaMlx(q);
+		if (q->mlx.m_eventDecreaseRate.IsExpired()) ScheduleDecreaseRateMlx(q, 0);
 	}
 }
 
 void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q) {
 	if (q->IsFinished()) return;
-	ScheduleDecreaseRateMlx(q, 0);
+	AdvanceIdleAlpha(q);
+	q->mlx.m_nextDecreaseCheck = Simulator::Now() + MicroSeconds(m_rateDecreaseInterval);
+	if (!m_lazyDcqcnTimers) ScheduleDecreaseRateMlx(q, 0);
 	if (q->mlx.m_decrease_cnp_arrived) {
 #if PRINT_LOG
 		printf("%lu rate dec: %08x %08x %u %u (%0.3lf %.3lf)->", Simulator::Now().GetTimeStep(), q->sip.Get(), q->dip.Get(), q->sport, q->dport, q->mlx.m_targetRate.GetBitRate() * 1e-9, q->m_rate.GetBitRate() * 1e-9);
@@ -774,7 +895,7 @@ void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q) {
 		// reset rate increase related things
 		q->mlx.m_rpTimeStage = 0;
 		q->mlx.m_decrease_cnp_arrived = false;
-		Simulator::Cancel(q->mlx.m_rpTimer);
+		Simulator::Remove(q->mlx.m_rpTimer);
 		q->mlx.m_rpTimer = Simulator::Schedule(MicroSeconds(m_rpgTimeReset), &RdmaHw::RateIncEventTimerMlx, this, q);
 #if PRINT_LOG
 		printf("(%.3lf %.3lf)\n", q->mlx.m_targetRate.GetBitRate() * 1e-9, q->m_rate.GetBitRate() * 1e-9);
@@ -783,14 +904,23 @@ void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q) {
 }
 void RdmaHw::ScheduleDecreaseRateMlx(Ptr<RdmaQueuePair> q, uint32_t delta) {
 	if (q->IsFinished()) return;
-	q->mlx.m_eventDecreaseRate = Simulator::Schedule(MicroSeconds(m_rateDecreaseInterval) + NanoSeconds(delta), &RdmaHw::CheckRateDecreaseMlx, this, q);
+	Time interval = MicroSeconds(m_rateDecreaseInterval);
+	if (!m_lazyDcqcnTimers || q->mlx.m_nextDecreaseCheck.IsZero())
+		q->mlx.m_nextDecreaseCheck = Simulator::Now() + interval + NanoSeconds(delta);
+	if (q->mlx.m_nextDecreaseCheck < Simulator::Now()) {
+		uint64_t slots = (Simulator::Now() - q->mlx.m_nextDecreaseCheck).GetTimeStep() / interval.GetTimeStep();
+		q->mlx.m_nextDecreaseCheck += interval * slots;
+		if (q->mlx.m_nextDecreaseCheck < Simulator::Now()) q->mlx.m_nextDecreaseCheck += interval;
+	}
+	q->mlx.m_eventDecreaseRate = Simulator::Schedule(q->mlx.m_nextDecreaseCheck - Simulator::Now(), &RdmaHw::CheckRateDecreaseMlx, this, q);
 }
 
 void RdmaHw::RateIncEventTimerMlx(Ptr<RdmaQueuePair> q) {
 	if (q->IsFinished()) return;
-	q->mlx.m_rpTimer = Simulator::Schedule(MicroSeconds(m_rpgTimeReset), &RdmaHw::RateIncEventTimerMlx, this, q);
 	RateIncEventMlx(q);
 	q->mlx.m_rpTimeStage++;
+	if (!m_lazyDcqcnTimers || q->m_rate != q->m_max_rate || q->mlx.m_targetRate != q->m_max_rate)
+		q->mlx.m_rpTimer = Simulator::Schedule(MicroSeconds(m_rpgTimeReset), &RdmaHw::RateIncEventTimerMlx, this, q);
 }
 void RdmaHw::RateIncEventMlx(Ptr<RdmaQueuePair> q) {
 	// check which increase phase: fast recovery, active increase, hyper increase

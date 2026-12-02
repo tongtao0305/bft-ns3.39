@@ -77,7 +77,7 @@ namespace ns3 {
         }
         if (m_messageType != 0) {
             ConsensusMessage message;
-            if (!packet || !ConsensusMessage::FromPacket(packet->Copy(), message) || static_cast<uint16_t>(message.type) != m_messageType) {
+            if (!packet || !ConsensusMessage::FromPacket(packet->Copy(), message, false) || static_cast<uint16_t>(message.type) != m_messageType) {
                 return decision;
             }
         }
@@ -434,6 +434,10 @@ namespace ns3 {
                 .SetParent<ConsensusTransport>()
                 .SetGroupName("Consensus")
                 .AddConstructor<RdmaConsensusTransport>()
+                .AddAttribute("MaxActiveQueuePairs", "Sender QP credits; excess messages wait without dropping.", UintegerValue(4096),
+                              MakeUintegerAccessor(&RdmaConsensusTransport::m_maxActiveQueuePairs), MakeUintegerChecker<uint32_t>(1))
+                .AddAttribute("MaxPendingSends", "Maximum waiting messages; overflow is an explicit failed flow.", UintegerValue(65536),
+                              MakeUintegerAccessor(&RdmaConsensusTransport::m_maxPendingSends), MakeUintegerChecker<uint32_t>(1))
                 .AddAttribute("PriorityGroup", "RDMA priority group used by consensus messages.", UintegerValue(3),
                               MakeUintegerAccessor(&RdmaConsensusTransport::m_priorityGroup), MakeUintegerChecker<uint16_t>())
                 .AddAttribute("Window", "Maximum RDMA bytes in flight; zero uses rate control defaults.", UintegerValue(0),
@@ -467,8 +471,12 @@ namespace ns3 {
     void RdmaConsensusTransport::Stop() {
         Simulator::Cancel(m_sourcePortRetryEvent);
         for (auto& [key, queuePair] : m_ownedQueuePairs) {
-            if (m_driver && m_driver->m_rdma) m_driver->m_rdma->CancelQueuePair(queuePair);
+            if (m_driver && m_driver->m_rdma) {
+                if (!queuePair->m_completed) ++m_driver->m_rdma->m_failedQueuePairs;
+                m_driver->m_rdma->CancelQueuePair(queuePair);
+            }
             queuePair->m_notifyAppFinish = Callback<void>();
+            queuePair->m_notifyAppFailure = Callback<void>();
             queuePair->m_applicationPayload = nullptr;
         }
         m_ownedQueuePairs.clear();
@@ -477,8 +485,11 @@ namespace ns3 {
         }
         m_running = false;
         m_reassembly.clear();
+        m_backgroundReassembly.clear();
         m_sourcePortsInUse.clear();
+        if (m_driver && m_driver->m_rdma) m_driver->m_rdma->m_failedQueuePairs += m_pendingSends;
         m_waitingForSourcePort.clear();
+        m_pendingSends = 0;
     }
 
     void RdmaConsensusTransport::Send(uint32_t peerId, Ptr<Packet> packet, const ConsensusTransportMetadata& metadata) {
@@ -489,11 +500,12 @@ namespace ns3 {
 
         if (m_iorsWireEnabled) {
             ConsensusMessage message;
-            if (ConsensusMessage::FromPacket(packet, message) &&
+            if (ConsensusMessage::FromPacket(packet, message, false) &&
                 (message.type == ConsensusMessageType::BIDL_TRANSACTION ||
                  message.type == ConsensusMessageType::BIDL_TRANSACTION_REPAIR ||
                  message.type == ConsensusMessageType::ZYZZYVA_ORDER_REQ ||
                  message.type == ConsensusMessageType::EZBFT_SPEC_ORDER) && !message.iorsPresent) {
+                ConsensusMessage::FromPacket(packet, message);
                 message.iorsPresent = true;
                 packet = message.ToPacket();
             }
@@ -518,9 +530,14 @@ namespace ns3 {
 
         InetSocketAddress local = InetSocketAddress::ConvertFrom(m_localAddress);
         InetSocketAddress remote = InetSocketAddress::ConvertFrom(peer->second);
-        uint16_t sourcePort = AllocateSourcePort(peerId, metadata.priorityGroup);
+        uint16_t sourcePort = m_ownedQueuePairs.size() < m_maxActiveQueuePairs ? AllocateSourcePort(peerId, metadata.priorityGroup) : 0;
         if (sourcePort == 0) {
+            if (m_pendingSends >= m_maxPendingSends) {
+                ++m_driver->m_rdma->m_failedQueuePairs;
+                return;
+            }
             m_waitingForSourcePort[peerId].push_back({packet->Copy(), metadata});
+            ++m_pendingSends;
             if (!m_sourcePortRetryEvent.IsRunning())
                 m_sourcePortRetryEvent = Simulator::Schedule(MicroSeconds(100), &RdmaConsensusTransport::RetryPendingSends, this);
             return;
@@ -532,6 +549,8 @@ namespace ns3 {
                                Simulator::GetMaximumSimulationTime());
         m_ownedQueuePairs[{remote.GetIpv4().Get(), sourcePort, metadata.priorityGroup}] =
             m_driver->m_rdma->GetQp(remote.GetIpv4().Get(), sourcePort, metadata.priorityGroup);
+        auto queuePair = m_ownedQueuePairs.at({remote.GetIpv4().Get(), sourcePort, metadata.priorityGroup});
+        queuePair->m_notifyAppFailure = MakeCallback(&RdmaConsensusTransport::HandleSendComplete, this).Bind(peerId, sourcePort, metadata.priorityGroup);
     }
 
     void RdmaConsensusTransport::DoDispose() {
@@ -548,6 +567,30 @@ namespace ns3 {
         }
 
         FlowKey key{sourceIp, sourcePort, priorityGroup};
+        auto background = m_backgroundReassembly.find(key);
+        if (sequence == 0 && background == m_backgroundReassembly.end()) {
+            ConsensusHeader header;
+            if (fragment->GetSize() >= header.GetSerializedSize()) {
+                fragment->PeekHeader(header);
+                if (header.IsValid() && header.GetMessageType() == ConsensusMessageType::RDMA_BACKGROUND_FLOW)
+                    background = m_backgroundReassembly.emplace(key, BackgroundReceive{header, 0}).first;
+            }
+        }
+        if (background != m_backgroundReassembly.end()) {
+            auto& state = background->second;
+            uint64_t frameBytes = uint64_t(state.header.GetSerializedSize()) + state.header.GetPayloadLength();
+            if (sequence != state.received || uint64_t(sequence) + fragment->GetSize() > frameBytes) return;
+            state.received += fragment->GetSize();
+            if (state.received == frameBytes) {
+                auto frame = Create<Packet>(state.header.GetPayloadLength());
+                frame->AddHeader(state.header);
+                uint32_t peerId = state.header.GetSenderId();
+                m_backgroundReassembly.erase(background);
+                Deliver(peerId, frame);
+                m_driver->m_rdma->DeleteRxQp(sourceIp, priorityGroup, sourcePort);
+            }
+            return;
+        }
         Ptr<Packet>& buffer = m_reassembly[key];
         if (!buffer) {
             buffer = Create<Packet>();
@@ -598,6 +641,7 @@ namespace ns3 {
         if (m_running && waiting != m_waitingForSourcePort.end() && !waiting->second.empty()) {
             PendingSend next = waiting->second.front();
             waiting->second.pop_front();
+            --m_pendingSends;
             if (waiting->second.empty()) m_waitingForSourcePort.erase(waiting);
             Simulator::ScheduleNow(&RdmaConsensusTransport::SendNow, this, peerId, next.packet, next.metadata);
         }
@@ -610,6 +654,7 @@ namespace ns3 {
             if (queue.empty()) continue;
             ready.push_back({peer, queue.front()});
             queue.pop_front();
+            --m_pendingSends;
         }
         for (const auto& [peer, pending] : ready) SendNow(peer, pending.packet, pending.metadata);
         for (auto waiting = m_waitingForSourcePort.begin(); waiting != m_waitingForSourcePort.end();) {

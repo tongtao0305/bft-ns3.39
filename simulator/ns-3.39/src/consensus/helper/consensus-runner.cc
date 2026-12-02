@@ -113,6 +113,9 @@ namespace ns3 {
         // 从 ConsensusStatistics 中提取完成请求数、完成事务数、吞吐量以及 P50/P95/P99 延迟
         ConsensusRunResult CollectResult(Ptr<ConsensusStatistics> statistics, uint64_t expectedRequests) {
             ConsensusRunResult result;
+            result.backgroundStarted = statistics->GetBackgroundStarted();
+            result.backgroundCompleted = statistics->GetBackgroundCompleted();
+            result.rdmaFailures = statistics->GetRdmaFailures();
             result.expectedRequests = expectedRequests;
             result.completedRequests = statistics->GetCompletedRequests();
             result.abortedRequests = statistics->GetAbortedRequests();
@@ -176,6 +179,9 @@ namespace ns3 {
                         config.engine));
             output << "{\n"
                    << "  \"git_commit\": \"" << commit << "\",\n"
+                   << "  \"background_started\": " << result.backgroundStarted << ",\n"
+                   << "  \"background_completed\": " << result.backgroundCompleted << ",\n"
+                   << "  \"rdma_failed_flows\": " << result.rdmaFailures << ",\n"
                    << "  \"git_dirty\": " << (!status.empty() ? "true" : "false") << ",\n"
                    << "  \"protocol_version\": \"" << protocolVersion << "\",\n"
                    << "  \"simulation_boundary\": \"deterministic authentication, application results and service delays; packet communication and quorum checks modeled\",\n"
@@ -515,7 +521,8 @@ namespace ns3 {
             }
         }
         result.interrupted = WasConsensusStopRequested();
-        result.success = !result.interrupted && result.completedRequests == expectedRequests;
+        result.success = !result.interrupted && result.completedRequests == expectedRequests &&
+                         result.backgroundStarted == result.backgroundCompleted && result.rdmaFailures == 0;
         if (config.architecture == "zyzzyva") {
             result.success &= result.replicaStateAgreement && result.replicaProgressMin >= expectedRequests;
             if (!config.zyzzyvaEquivocationEnabled) result.success &= result.replicaProgressMax == expectedRequests;
@@ -700,6 +707,7 @@ namespace ns3 {
         const uint64_t expectedTransactions = expectedRequests * config.transactionsPerRequest;
         result.interrupted = WasConsensusStopRequested();
         result.success &= !result.interrupted;
+        result.success &= result.backgroundStarted == result.backgroundCompleted && result.rdmaFailures == 0;
         result.success &= result.replicaStateAgreement && result.replicaProgressMin >= expectedTransactions &&
                           result.replicaProgressMax >= expectedTransactions;
         if (writeResults) {

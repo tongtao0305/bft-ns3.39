@@ -192,6 +192,7 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch) {
 				m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize(), found, unsched);
 				m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize(), found);
 			} else {
+				DynamicCast<QbbNetDevice>(m_devices[idx])->m_traceDrop(p, qIndex);
 				return; // Drop
 			}
 			CheckAndSendPfc(inDev, qIndex);

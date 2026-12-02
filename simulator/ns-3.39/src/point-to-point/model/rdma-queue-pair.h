@@ -6,6 +6,7 @@
 #include <ns3/ipv4-address.h>
 #include <ns3/data-rate.h>
 #include <ns3/event-id.h>
+#include <ns3/tag.h>
 #include <ns3/custom-header.h>
 #include <ns3/int-header.h>
 #include <vector>
@@ -14,6 +15,17 @@
 
 namespace ns3 {
 
+class RdmaFlowIdTag : public Tag {
+public:
+	static TypeId GetTypeId();
+	TypeId GetInstanceTypeId() const override;
+	uint32_t GetSerializedSize() const override;
+	void Serialize(TagBuffer buffer) const override;
+	void Deserialize(TagBuffer buffer) override;
+	void Print(std::ostream& stream) const override;
+	uint64_t flowId{0};
+};
+
 class RdmaQueuePair : public Object {
 public:
 	Time startTime;
@@ -21,6 +33,11 @@ public:
 	uint16_t sport, dport;
 	uint64_t m_size;
 	bool m_completed{false};
+	uint64_t m_flowId{0};
+	Time m_lastProgress;
+	Time m_lastTransmission;
+	uint32_t m_timeoutRetries{0};
+	Callback<void> m_notifyAppFailure;
 	uint64_t snd_nxt, snd_una; // next seq to send, the highest unacked seq
 	uint16_t m_pg;
 	uint16_t m_ipid;
@@ -51,6 +68,8 @@ public:
 		double m_alpha;
 		bool m_alpha_cnp_arrived; // indicate if CNP arrived in the last slot
 		bool m_first_cnp; // indicate if the current CNP is the first CNP
+		Time m_nextAlphaUpdate;
+		Time m_nextDecreaseCheck;
 		EventId m_eventDecreaseRate;
 		bool m_decrease_cnp_arrived; // indicate if CNP arrived in the last slot
 		uint32_t m_rpTimeStage;
@@ -147,6 +166,7 @@ public:
 	Time m_nackTimer;
 	int32_t m_milestone_rx;
 	uint32_t m_lastNACK;
+	uint64_t m_flowId{0};
 	EventId QcnTimerEvent; // if destroy this rxQp, remember to cancel this timer
 
 	static TypeId GetTypeId (void);
@@ -157,6 +177,7 @@ public:
 class RdmaQueuePairGroup : public Object {
 public:
 	std::vector<Ptr<RdmaQueuePair> > m_qps;
+	uint32_t m_priorityMask{0};
 	//std::vector<Ptr<RdmaRxQueuePair> > m_rxQps;
 
 	static TypeId GetTypeId (void);

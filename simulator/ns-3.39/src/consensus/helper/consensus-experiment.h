@@ -222,6 +222,7 @@ namespace ns3 {
         uint32_t zyzzyvaRecoveryRule{1};
         bool bidlNativeSequencing{true};
         bool bidlCompactOrderNotifications{false};
+        bool bidlCheckAfterFullExecution{false};
         uint32_t bidlAttackMode{0};
         bool zyzzyvaEquivocationEnabled{false};
         bool zyzzyvaViewChangeEnabled{true};
@@ -264,6 +265,11 @@ namespace ns3 {
         double rdmaAlphaResumeInterval{1.0};
         double rdmaRateDecreaseInterval{4.0};
         double rdmaRpTimer{300.0};
+        bool rdmaLazyDcqcnTimers{true};
+        double rdmaRetransmitTimeoutUs{1000.0};
+        uint32_t rdmaMaxTimeoutRetries{12};
+        uint32_t rdmaMaxActiveQueuePairs{4096};
+        uint32_t rdmaMaxPendingSends{65536};
         double rdmaEwmaGain{0.00390625};
         double rdmaTargetUtilization{0.95};
         double pintLogBase{1.01};
@@ -394,6 +400,9 @@ namespace ns3 {
         void AttachIorsSwitches(const NodeContainer& switches);
 
         uint64_t GetCompletedRequests() const;
+        uint64_t GetBackgroundStarted() const;
+        uint64_t GetBackgroundCompleted() const { return m_backgroundCompletedCount; }
+        uint64_t GetRdmaFailures() const;
         uint64_t GetAbortedRequests() const { return m_abortedRequests; }
         uint64_t GetMeasuredRequests() const;
         uint64_t GetCompletedTransactions() const;
@@ -538,6 +547,8 @@ namespace ns3 {
         std::array<BackgroundAggregate, 3> m_backgroundAggregates;
         struct IorsEventSample { uint32_t switchId; uint8_t protocol; uint32_t senderId; uint64_t epoch; uint64_t instance; uint64_t digest; uint8_t evidence; Time time; };
         std::vector<IorsEventSample> m_iorsEvents;
+        std::map<std::tuple<uint32_t, uint8_t, uint32_t, uint8_t>, uint64_t> m_iorsCounts;
+        std::map<std::tuple<uint32_t, uint32_t, uint16_t, uint8_t, uint8_t>, uint64_t> m_candidateCounts;
         struct CandidateEventSample { Time time; uint32_t senderId; uint32_t receiverId; uint16_t type;
                                       uint64_t view; uint64_t instanceId; uint64_t digest; uint32_t clientId; uint64_t requestId; uint8_t phase; uint8_t marked; };
         void RecordCandidateEvent(const CandidateEventSample& event);

@@ -140,6 +140,8 @@ namespace ns3 {
                               BooleanValue(false), MakeBooleanAccessor(&BidlApplication::m_nativeSequencing), MakeBooleanChecker())
                 .AddAttribute("CompactOrderNotifications", "Send transaction hashes on the normal path; fetch canonical contents on mismatch.",
                               BooleanValue(false), MakeBooleanAccessor(&BidlApplication::m_compactOrderNotifications), MakeBooleanChecker())
+                .AddAttribute("CheckAfterFullExecution", "Wait for full speculative execution on a matching branch; certified missing or conflicting branches can recover early.",
+                              BooleanValue(false), MakeBooleanAccessor(&BidlApplication::m_checkAfterFullExecution), MakeBooleanChecker())
                 .AddAttribute("AttackMode", "0=colluding client content replacement; 1=unsigned sequence alteration preserving client authentication.",
                               UintegerValue(0), MakeUintegerAccessor(&BidlApplication::m_attackMode), MakeUintegerChecker<uint32_t>(0, 1))
                 .AddAttribute("SequencerTimeout", "Unsequenced client request timeout for PBFT leader replacement.",
@@ -1314,15 +1316,40 @@ namespace ns3 {
             if (canonical) block.canonicalTransactions = candidate.canonicalTransactions;
             block.orderedSenders = candidate.orderedSenders;
             block.ordered = true;
+            if (!wasOrdered) {
+                block.orderedAt = Simulator::Now();
+                const uint64_t snapshotDigest = ComputeBlockDigest(block.blockId, block.transactionCount);
+                block.localMatchAtOrder = snapshotDigest == 0 ? 0 : (snapshotDigest == block.digest ? 1 : 2);
+                for (uint64_t sequence = block.blockId; sequence < block.blockId + block.transactionCount; ++sequence) {
+                    block.executedAtOrder += m_executedTransactions.count(sequence);
+                    block.missingAtOrder += m_transactions.count(sequence) == 0;
+                    block.verifyingAtOrder += m_verificationPending.count(sequence);
+                    block.markedAtOrder += m_iorsPendingMarked.count(sequence);
+                    auto interval = m_speculativeIntervals.find(sequence);
+                    if (interval != m_speculativeIntervals.end()) {
+                        if (!block.speculativeStarted || interval->second.first < block.speculativeStart)
+                            block.speculativeStart = interval->second.first;
+                        block.speculativeStarted = true;
+                        if (m_executedTransactions.count(sequence)) {
+                            block.speculativeFinish = std::max(block.speculativeFinish, interval->second.second);
+                            ++block.normalCompleted;
+                            block.normalService += m_executionTimePerTransaction *
+                                std::max<uint32_t>(1, m_transactions.at(sequence).transactionCount);
+                        }
+                    }
+                }
+            }
             for (uint64_t sequence = block.blockId; sequence < block.blockId + block.transactionCount; ++sequence)
                 m_orderedSequenceBlocks[sequence] = block.blockId;
-            const uint64_t localDigest = ComputeBlockDigest(message.instanceId, message.transactionCount);
-            block.requiresReexecution = block.requiresReexecution || localDigest != message.digest;
-            for (const auto& record : block.canonicalTransactions) {
-                auto local = m_transactions.find(record.sequence);
-                if ((!m_compactOrderNotifications && local == m_transactions.end()) ||
-                    (local != m_transactions.end() && (local->second.clientId != record.request.clientId ||
-                    local->second.requestId != record.request.requestId))) block.requiresReexecution = true;
+            if (!m_checkAfterFullExecution) {
+                const uint64_t localDigest = ComputeBlockDigest(message.instanceId, message.transactionCount);
+                block.requiresReexecution = block.requiresReexecution || localDigest != message.digest;
+                for (const auto& record : block.canonicalTransactions) {
+                    auto local = m_transactions.find(record.sequence);
+                    if ((!m_compactOrderNotifications && local == m_transactions.end()) ||
+                        (local != m_transactions.end() && (local->second.clientId != record.request.clientId ||
+                        local->second.requestId != record.request.requestId))) block.requiresReexecution = true;
+                }
             }
             m_observedOrderView = message.view;
             if (!wasOrdered) {
@@ -1489,9 +1516,14 @@ namespace ns3 {
     }
 
     void BidlApplication::TryExecuteNextTransaction() {
-        if (!m_running || m_executionBusy) {
+        if (!m_running || m_executionBusy || m_recoveryBusy) {
             return;
         }
+        if (!m_pendingRecoveryBlocks.empty() && *m_pendingRecoveryBlocks.begin() <= m_nextExecutionSequence) {
+            TryPersist(m_blocks.at(*m_pendingRecoveryBlocks.begin()));
+            if (m_recoveryBusy || !m_pendingRecoveryBlocks.empty()) return;
+        }
+        while (m_executedTransactions.count(m_nextExecutionSequence)) ++m_nextExecutionSequence;
         auto transaction = m_transactions.find(m_nextExecutionSequence);
         while (transaction != m_transactions.end() && m_denylistEnabled &&
                m_denylist.count(transaction->second.clientId)) {
@@ -1500,11 +1532,24 @@ namespace ns3 {
             transaction = m_transactions.find(m_nextExecutionSequence);
         }
         if (transaction == m_transactions.end()) {
+            if (m_nextExecutionSequence <= m_highestObservedTransactionSequence && m_activeGap == 0) {
+                m_activeGap = m_nextExecutionSequence;
+                m_activeGapStart = Simulator::Now();
+            }
             return;
         }
+        CloseExecutionGap();
 
         m_executionBusy = true;
         Time service = m_executionTimePerTransaction * std::max<uint32_t>(1, transaction->second.transactionCount);
+        const Time serviceStart = m_resourceModel->GetNextCpuServiceStart();
+        m_speculativeIntervals[m_nextExecutionSequence] = {serviceStart, Seconds(0)};
+        auto ordered = m_orderedSequenceBlocks.find(m_nextExecutionSequence);
+        if (ordered != m_orderedSequenceBlocks.end()) {
+            auto& block = m_blocks.at(ordered->second);
+            if (!block.speculativeStarted || serviceStart < block.speculativeStart) block.speculativeStart = serviceStart;
+            block.speculativeStarted = true;
+        }
         TraceTransaction(m_nextExecutionSequence, BIDL_CANDIDATE_EXECUTION_QUEUED);
         m_resourceModel->SubmitCpuTask(service, MakeCallback(&BidlApplication::CompleteTransaction, this)
                                                   .Bind(m_nextExecutionSequence, m_executionGeneration));
@@ -1515,6 +1560,7 @@ namespace ns3 {
             return;
         }
         m_executedTransactions.insert(sequence);
+        m_speculativeIntervals[sequence].second = Simulator::Now();
         TraceTransaction(sequence, BIDL_CANDIDATE_SPECULATIVE_EXECUTION);
         m_transactionExecutionTimes[sequence] = Simulator::Now();
         ++m_nextExecutionSequence;
@@ -1527,6 +1573,10 @@ namespace ns3 {
         if (block != m_blocks.begin()) {
             --block;
             if (sequence < block->first + block->second.transactionCount) {
+                ++block->second.normalCompleted;
+                block->second.normalService += m_executionTimePerTransaction *
+                    std::max<uint32_t>(1, m_transactions.at(sequence).transactionCount);
+                block->second.speculativeFinish = std::max(block->second.speculativeFinish, Simulator::Now());
                 TryPersist(block->second);
             }
         }
@@ -1560,9 +1610,24 @@ namespace ns3 {
             return;
         }
         if (block->second.requiresReexecution && block->second.canonicalTransactions.empty()) return;
-        ++m_executionGeneration;
-        m_executionBusy = false;
+        m_recoveryBusy = false;
+        block->second.recoveryRepeated = block->second.recoveryScheduledRepeated;
+        block->second.recoveryFirst = block->second.recoveryScheduledFirst;
+        block->second.recoveryFinishedAt = Simulator::Now();
         for (const auto& record : block->second.canonicalTransactions) {
+            auto duplicate = m_digestSequences.find(record.request.digest);
+            if (duplicate != m_digestSequences.end() && duplicate->second != record.sequence &&
+                !m_executedTransactions.count(duplicate->second)) {
+                const uint64_t obsolete = duplicate->second;
+                m_transactions.erase(obsolete);
+                m_invalidTransactions.erase(obsolete);
+                m_transactionSource.erase(obsolete);
+                m_transactionEpoch.erase(obsolete);
+                m_transactionArrivalTimes.erase(obsolete);
+                m_speculativeIntervals.erase(obsolete);
+                m_nextGapSequence = std::min(m_nextGapSequence, obsolete);
+                m_digestSequences.erase(duplicate);
+            }
             auto previous = m_transactions.find(record.sequence);
             if (previous != m_transactions.end()) {
                 if (m_executedTransactions.count(record.sequence) &&
@@ -1585,6 +1650,8 @@ namespace ns3 {
         }
         if (ComputeBlockDigest(blockId, block->second.transactionCount) != block->second.digest) return;
         block->second.reexecutionComplete = true;
+        if (m_activeGap >= blockId && m_activeGap < blockId + block->second.transactionCount) CloseExecutionGap();
+        AdvanceGapProgress();
         for (uint64_t sequence = blockId; sequence < blockId + block->second.transactionCount; ++sequence) {
             if (m_deferredTransactions.erase(sequence) != 0) {
                 m_executedTransactions.insert(sequence);
@@ -1745,7 +1812,19 @@ namespace ns3 {
         if (!block.ordered || block.aborted || block.storageScheduled || block.resultSubmitted) {
             return;
         }
-        if (m_compactOrderNotifications && !block.requiresReexecution) {
+        if (m_checkAfterFullExecution && !block.consistencyChecked) {
+            const uint64_t localDigest = ComputeBlockDigest(block.blockId, block.transactionCount);
+            if (!AllTransactionsExecuted(block) && localDigest == block.digest) return;
+            block.requiresReexecution = localDigest != block.digest;
+            for (const auto& record : block.canonicalTransactions) {
+                auto local = m_transactions.find(record.sequence);
+                if (local == m_transactions.end() || local->second.clientId != record.request.clientId ||
+                    local->second.requestId != record.request.requestId)
+                    block.requiresReexecution = true;
+            }
+            block.consistencyChecked = true;
+        }
+        if (!m_checkAfterFullExecution && m_compactOrderNotifications && !block.requiresReexecution) {
             const uint64_t localDigest = ComputeBlockDigest(block.blockId, block.transactionCount);
             block.requiresReexecution = localDigest != block.digest;
         }
@@ -1754,13 +1833,7 @@ namespace ns3 {
                 if (!m_blockFetchEvents.count(block.blockId)) RequestCanonicalBlock(block.blockId);
                 return;
             }
-            if (!block.reexecutionScheduled) {
-                block.reexecutionScheduled = true;
-                block.reexecutionStartedAt = Simulator::Now();
-                for (const auto& record : block.canonicalTransactions) TraceTransaction(record.sequence, BIDL_CANDIDATE_CORRECTION_QUEUED);
-                m_resourceModel->SubmitCpuTask(m_executionTimePerTransaction * block.transactionCount,
-                    MakeCallback(&BidlApplication::CompleteBlockReexecution, this).Bind(block.blockId));
-            }
+            ScheduleRecovery(block);
             return;
         }
         if (!AllTransactionsExecuted(block)) {
@@ -1773,11 +1846,7 @@ namespace ns3 {
                 hasDeferred = hasDeferred || m_deferredTransactions.count(sequence) != 0;
             }
             if (onlyDeferred && hasDeferred && !block.reexecutionScheduled) {
-                block.reexecutionScheduled = true;
-                block.reexecutionStartedAt = Simulator::Now();
-                for (const auto& record : block.canonicalTransactions) TraceTransaction(record.sequence, BIDL_CANDIDATE_CORRECTION_QUEUED);
-                m_resourceModel->SubmitCpuTask(m_executionTimePerTransaction * block.transactionCount,
-                    MakeCallback(&BidlApplication::CompleteBlockReexecution, this).Bind(block.blockId));
+                ScheduleRecovery(block);
             }
             return;
         }
@@ -1792,13 +1861,7 @@ namespace ns3 {
             m_phaseChangedTrace(m_nodeId, block.blockId, BIDL_P2_VERIFY_EXECUTE, executionLatency);
         }
         if (BlockContainsInvalidTransaction(block) && !block.reexecutionComplete) {
-            if (!block.reexecutionScheduled) {
-                block.reexecutionScheduled = true;
-                block.reexecutionStartedAt = Simulator::Now();
-                Time service = m_executionTimePerTransaction * block.transactionCount;
-                for (const auto& record : block.canonicalTransactions) TraceTransaction(record.sequence, BIDL_CANDIDATE_CORRECTION_QUEUED);
-                m_resourceModel->SubmitCpuTask(service, MakeCallback(&BidlApplication::CompleteBlockReexecution, this).Bind(block.blockId));
-            }
+            ScheduleRecovery(block);
             return;
         }
         if (!block.approvalComplete) {
@@ -1811,6 +1874,58 @@ namespace ns3 {
             return;
         }
         SubmitExecutionResult(block);
+    }
+
+    void BidlApplication::ScheduleRecovery(BidlBlockState& block) {
+        if (block.reexecutionScheduled) return;
+        if (block.canonicalTransactions.empty()) {
+            if (!m_blockFetchEvents.count(block.blockId)) RequestCanonicalBlock(block.blockId);
+            return;
+        }
+        m_pendingRecoveryBlocks.insert(block.blockId);
+        if (m_executionBusy || m_recoveryBusy || block.blockId > m_nextExecutionSequence ||
+            *m_pendingRecoveryBlocks.begin() != block.blockId) return;
+        m_pendingRecoveryBlocks.erase(block.blockId);
+        m_recoveryBusy = true;
+        block.reexecutionScheduled = true;
+        block.reexecutionStartedAt = Simulator::Now();
+        block.recoveryServiceStart = m_resourceModel->GetNextCpuServiceStart();
+        block.recoveryService = m_executionTimePerTransaction * block.transactionCount;
+        for (uint64_t sequence = block.blockId; sequence < block.blockId + block.transactionCount; ++sequence) {
+            if (m_executedTransactions.count(sequence)) ++block.recoveryScheduledRepeated;
+            else ++block.recoveryScheduledFirst;
+            TraceTransaction(sequence, BIDL_CANDIDATE_CORRECTION_QUEUED);
+        }
+        m_resourceModel->SubmitCpuTask(block.recoveryService,
+            MakeCallback(&BidlApplication::CompleteBlockReexecution, this).Bind(block.blockId));
+    }
+
+    void BidlApplication::CloseExecutionGap() {
+        if (m_activeGap == 0) return;
+        m_gapDurations[m_activeGap] += Simulator::Now() - m_activeGapStart;
+        m_activeGap = 0;
+    }
+
+    Time BidlApplication::GetGapBlockedTime(uint64_t blockId, Time observedAt) const {
+        const auto& block = m_blocks.at(blockId);
+        Time duration;
+        for (auto gap = m_gapDurations.lower_bound(blockId);
+             gap != m_gapDurations.end() && gap->first < blockId + block.transactionCount; ++gap)
+            duration += gap->second;
+        if (m_activeGap >= blockId && m_activeGap < blockId + block.transactionCount)
+            duration += observedAt - m_activeGapStart;
+        return duration;
+    }
+
+    Time BidlApplication::GetInflightExecutionService(uint64_t blockId, Time observedAt) const {
+        const auto& block = m_blocks.at(blockId);
+        if (!m_executionBusy || m_nextExecutionSequence < blockId ||
+            m_nextExecutionSequence >= blockId + block.transactionCount) return Seconds(0);
+        auto interval = m_speculativeIntervals.find(m_nextExecutionSequence);
+        if (interval == m_speculativeIntervals.end() || observedAt <= interval->second.first) return Seconds(0);
+        const Time service = m_executionTimePerTransaction *
+            std::max<uint32_t>(1, m_transactions.at(m_nextExecutionSequence).transactionCount);
+        return std::min(service, observedAt - interval->second.first);
     }
 
     void BidlApplication::CompleteStorage(uint64_t blockId) {
@@ -1847,6 +1962,9 @@ namespace ns3 {
         }
         BidlBlockState& block = iterator->second;
         block.committed = true;
+        block.committedAt = Simulator::Now();
+        for (uint64_t sequence = blockId; sequence < blockId + block.transactionCount; ++sequence)
+            m_speculativeIntervals.erase(sequence);
         m_committedBlockIds.insert(block.blockId);
         ++m_committedBlocks;
         m_committedTransactions += block.transactionCount;

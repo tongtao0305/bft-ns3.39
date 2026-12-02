@@ -75,6 +75,26 @@ namespace ns3 {
         bool reexecutionScheduled{false};
         bool reexecutionComplete{false};
         bool requiresReexecution{false};
+        bool consistencyChecked{false};
+        Time orderedAt{Seconds(0)};
+        Time speculativeStart{Seconds(0)};
+        Time speculativeFinish{Seconds(0)};
+        bool speculativeStarted{false};
+        uint32_t executedAtOrder{0};
+        uint32_t missingAtOrder{0};
+        uint32_t verifyingAtOrder{0};
+        uint32_t markedAtOrder{0};
+        uint32_t localMatchAtOrder{0};
+        uint32_t normalCompleted{0};
+        Time normalService{Seconds(0)};
+        uint32_t recoveryRepeated{0};
+        uint32_t recoveryFirst{0};
+        uint32_t recoveryScheduledRepeated{0};
+        uint32_t recoveryScheduledFirst{0};
+        Time recoveryService{Seconds(0)};
+        Time recoveryServiceStart{Seconds(0)};
+        Time recoveryFinishedAt{Seconds(0)};
+        Time committedAt{Seconds(0)};
         bool approvalScheduled{false};
         bool approvalComplete{false};
         bool storageScheduled{false};
@@ -104,6 +124,8 @@ namespace ns3 {
         friend class BidlRepairSourceTestCase;
         friend class BidlCanonicalRecoveryTestCase;
         friend class BidlReplayAdmissionTestCase;
+        friend class BidlFullBlockCheckTestCase;
+        friend class BidlRecoveryAccountingTestCase;
         public:
         static TypeId GetTypeId();
 
@@ -138,6 +160,9 @@ namespace ns3 {
         bool IsSequencer() const;
         bool IsExecutor() const { return m_role == BIDL_EXECUTOR; }
         double GetTransactionThroughput() const;
+        const std::map<uint64_t, BidlBlockState>& GetBlockStates() const { return m_blocks; }
+        Time GetGapBlockedTime(uint64_t blockId, Time observedAt) const;
+        Time GetInflightExecutionService(uint64_t blockId, Time observedAt) const;
         Ptr<ConsensusEngine> GetEngine() const;
         static std::vector<uint8_t> EncodeTransactions(const std::vector<BidlTransactionRecord>& records);
         static bool DecodeTransactions(const std::vector<uint8_t>& bytes, std::vector<BidlTransactionRecord>& records);
@@ -212,6 +237,8 @@ namespace ns3 {
         void CompleteBlockReexecution(uint64_t blockId);
         void CompleteApproval(uint64_t blockId);
         void TryPersist(BidlBlockState& block);
+        void ScheduleRecovery(BidlBlockState& block);
+        void CloseExecutionGap();
         void CompleteStorage(uint64_t blockId);
         void TryCommit(BidlBlockState& block);
         void CompleteCommit(uint64_t blockId);
@@ -244,6 +271,13 @@ namespace ns3 {
         uint64_t m_sequenceView{0};
         bool m_nativeSequencing{false};
         bool m_compactOrderNotifications{false};
+        bool m_checkAfterFullExecution{false};
+        bool m_recoveryBusy{false};
+        std::set<uint64_t> m_pendingRecoveryBlocks;
+        std::map<uint64_t, std::pair<Time, Time>> m_speculativeIntervals;
+        std::map<uint64_t, Time> m_gapDurations;
+        uint64_t m_activeGap{0};
+        Time m_activeGapStart{Seconds(0)};
         uint32_t m_attackMode{0};
         std::map<std::pair<uint32_t, uint64_t>, std::set<uint32_t>> m_metadataConflictReporters;
         Time m_sequencerTimeout{MilliSeconds(50)};

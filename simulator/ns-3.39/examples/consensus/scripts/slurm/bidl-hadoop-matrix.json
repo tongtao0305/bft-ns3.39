@@ -1,5 +1,5 @@
 {
-  "description": "BIDL: DCQCN normal control plus paired attack and attack+IORS arms for DCQCN/HPCC/TIMELY/DCTCP; Hadoop 2-3s, fixed seed/run=1.",
+  "description": "BIDL: 63 tasks at 0-30 Gbit/s/host; 30G is the overload boundary. DCQCN normal control and paired attack/IORS arms, Hadoop 2-3s, seed/run=1.",
   "seeds": [
     1
   ],
@@ -14,22 +14,19 @@
     "simulationTime": 20
   },
   "slurm": {
-    "tasks_per_node": 1,
-    "memory": "16G",
-    "time": "04:00:00"
+    "tasks_per_node": 4,
+    "memory": "12G",
+    "time": "1-00:00:00"
   },
   "axes": {
     "flowFile": [
+      "",
       "examples/consensus/workloads/hadoop/bg-hadoop-128host-5G-2t3.txt",
       "examples/consensus/workloads/hadoop/bg-hadoop-128host-10G-2t3.txt",
       "examples/consensus/workloads/hadoop/bg-hadoop-128host-15G-2t3.txt",
       "examples/consensus/workloads/hadoop/bg-hadoop-128host-20G-2t3.txt",
       "examples/consensus/workloads/hadoop/bg-hadoop-128host-25G-2t3.txt",
-      "examples/consensus/workloads/hadoop/bg-hadoop-128host-30G-2t3.txt",
-      "examples/consensus/workloads/hadoop/bg-hadoop-128host-35G-2t3.txt",
-      "examples/consensus/workloads/hadoop/bg-hadoop-128host-40G-2t3.txt",
-      "examples/consensus/workloads/hadoop/bg-hadoop-128host-45G-2t3.txt",
-      "examples/consensus/workloads/hadoop/bg-hadoop-128host-50G-2t3.txt"
+      "examples/consensus/workloads/hadoop/bg-hadoop-128host-30G-2t3.txt"
     ]
   },
   "cases": [

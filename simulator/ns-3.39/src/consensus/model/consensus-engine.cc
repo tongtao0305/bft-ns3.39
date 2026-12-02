@@ -41,6 +41,12 @@ namespace ns3 {
         SubmitTask(serviceTime, completed, m_storageAvailableTimes);
     }
 
+    Time ConsensusResourceModel::GetNextCpuServiceStart() {
+        EnsureCapacity();
+        return m_mode == RESOURCE_IMMEDIATE ? Simulator::Now() :
+            std::max(Simulator::Now(), *std::min_element(m_cpuAvailableTimes.begin(), m_cpuAvailableTimes.end()));
+    }
+
     void ConsensusResourceModel::Reset() {
         m_cpuAvailableTimes.clear();
         m_storageAvailableTimes.clear();

@@ -30,7 +30,7 @@ RUNTIME = [
 
 # One maintained matrix file; no duplicated embedded experiment defaults.
 DEFAULT_SPEC = SCRIPT.with_name('bidl-hadoop-matrix.json')
-DEFAULT_RESOURCES = {'tasks_per_node': 1, 'memory': '16G', 'time': '04:00:00'}
+DEFAULT_RESOURCES = {'tasks_per_node': 4, 'memory': '12G', 'time': '1-00:00:00'}
 
 
 def digest(path):
@@ -195,7 +195,7 @@ def prepare(args):
             row = {key: parameters.get(key, '') for key in fields}
             load = re.search(r'128host-(\d+)G-', parameters.get('flowFile', ''))
             row.update(task_id=index, case=name, seed=seed, run=int(parameters.get('run', 1)),
-                       hadoop_Gbps_per_host=int(load.group(1)) if load else '')
+                       hadoop_Gbps_per_host=int(load.group(1)) if load else 0)
             writer.writerow(row)
     (output / 'tasks.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'Prepared {len(tasks)} tasks in {output}; no experiments started. Review tasks.csv before submission.')
@@ -374,11 +374,11 @@ def example(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    p = commands.add_parser('example', help='Print or export the maintained 90-task BIDL/Hadoop matrix')
+    p = commands.add_parser('example', help='Print or export the maintained 63-task 0-30G BIDL/Hadoop matrix')
     p.add_argument('--output', type=Path, help='New JSON file; existing files are not overwritten')
     p.set_defaults(action=example)
     p = commands.add_parser('prepare', help='Expand a matrix into task configurations; no jobs are started')
-    p.add_argument('--spec', type=Path, help='JSON matrix; defaults to bidl-hadoop-matrix.json (90 tasks)')
+    p.add_argument('--spec', type=Path, help='JSON matrix; defaults to bidl-hadoop-matrix.json (63 tasks)')
     p.add_argument('--output', type=Path, required=True, help='New campaign directory under the ns-3 root')
     p.add_argument('--binary', type=Path, help='Simulator under the ns-3 root; recorded and verified for every task')
     p.add_argument('--cases', nargs='+', help='Select named comparison groups from the matrix')
@@ -395,8 +395,8 @@ def main():
     p.add_argument('--account', default=os.environ.get('CONSENSUS_SLURM_ACCOUNT'))
     p.add_argument('--workers', nargs='+', default=default_workers)
     p.add_argument('--tasks-per-node', type=int, default=os.environ.get('CONSENSUS_TASKS_PER_NODE'), help='CLI/environment overrides matrix resource budget')
-    p.add_argument('--memory', default=os.environ.get('CONSENSUS_SLURM_MEMORY'), help='Overrides matrix memory (default 16G)')
-    p.add_argument('--time', default=os.environ.get('CONSENSUS_SLURM_TIME'), help='Overrides matrix time (default 04:00:00)')
+    p.add_argument('--memory', default=os.environ.get('CONSENSUS_SLURM_MEMORY'), help='Overrides matrix memory (default 12G)')
+    p.add_argument('--time', default=os.environ.get('CONSENSUS_SLURM_TIME'), help='Overrides matrix time (default 1 day)')
     p.add_argument('--dry-run', action='store_true', help='Print submission commands and job script only')
     p.set_defaults(action=submit)
     p = commands.add_parser('collect', help='Copy worker-local results and logs back with rsync')

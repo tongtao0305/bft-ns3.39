@@ -15,6 +15,9 @@ namespace ns3 {
         bool success{false};
         bool interrupted{false};
         uint64_t expectedRequests{0};
+        uint64_t backgroundStarted{0};
+        uint64_t backgroundCompleted{0};
+        uint64_t rdmaFailures{0};
         uint64_t completedRequests{0};
         uint64_t completedTransactions{0};
         uint64_t committedBlocks{0};

@@ -73,6 +73,7 @@ TypeId RdmaEgressQueue::GetTypeId (void)
 
 RdmaEgressQueue::RdmaEgressQueue() {
 	m_rrlast = 0;
+	hostDequeueIndex = 0;
 	m_qlast = 0;
 	m_ackQ = CreateObject<DropTailQueue<Packet>>();
 	m_ackQ->SetAttribute("MaxSize", QueueSizeValue (QueueSize (BYTES, 0xffffffff))); // queue limit is on a higher level, not here
@@ -115,6 +116,10 @@ int RdmaEgressQueue::GetNextQindex(bool paused[]) {
 	for (uint32_t dorr = 0; dorr < 2; dorr++) {
 		hostDequeueIndex++;
 		if (hostDequeueIndex % 2) {
+			bool unpaused = false;
+			for (uint32_t priority = 0; priority < qCnt; ++priority)
+				unpaused |= (m_qpGrp->m_priorityMask & (uint32_t(1) << priority)) && !paused[priority];
+			if (!unpaused && m_qpGrp->m_priorityMask != 0) continue;
 			uint32_t fcount = m_qpGrp->GetN();
 			uint32_t min_finish_id = 0xffffffff;
 			for (qIndex = 1; qIndex <= fcount; qIndex++) {
@@ -135,7 +140,7 @@ int RdmaEgressQueue::GetNextQindex(bool paused[]) {
 			}
 
 			// clear the finished qp
-			if (min_finish_id < 0xffffffff) {
+			if (min_finish_id < 0xffffffff && (res == -1024 || m_completedSinceCompact >= 64)) {
 				int nxt = min_finish_id;
 				auto &qps = m_qpGrp->m_qps;
 				for (int i = min_finish_id + 1; i < fcount; i++) if (!qps[i]->IsFinished()) {
@@ -145,6 +150,7 @@ int RdmaEgressQueue::GetNextQindex(bool paused[]) {
 						nxt++;
 					}
 				qps.resize(nxt);
+				m_completedSinceCompact = 0;
 			}
 
 			if (res != -1024) {
@@ -607,7 +613,11 @@ void QbbNetDevice::SendPfc(uint32_t qIndex, uint32_t type) {
 	p->AddHeader(pauseh);
 	Ipv4Header ipv4h;  // Prepare IPv4 header
 	ipv4h.SetProtocol(0xFE);
-	ipv4h.SetSource(m_node->GetObject<Ipv4>()->GetAddress(m_ifIndex, 0).GetLocal());
+	Ipv4Address source = Ipv4Address::GetAny();
+	auto ipv4 = m_node->GetObject<Ipv4>();
+	int32_t interface = ipv4 ? ipv4->GetInterfaceForDevice(this) : -1;
+	if (interface >= 0 && ipv4->GetNAddresses(interface) != 0) source = ipv4->GetAddress(interface, 0).GetLocal();
+	ipv4h.SetSource(source);
 	ipv4h.SetDestination(Ipv4Address("255.255.255.255"));
 	ipv4h.SetPayloadSize(p->GetSize());
 	ipv4h.SetTtl(1);
