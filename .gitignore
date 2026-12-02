@@ -40,6 +40,16 @@ __pycache__/
 # Simulation outputs
 simulator/ns-3.39/results/
 simulator/ns-3.39/run-logs/
+!simulator/ns-3.39/run-logs/
+simulator/ns-3.39/run-logs/*
+!simulator/ns-3.39/run-logs/bidl-hadoop-recovery-20261118/
+!simulator/ns-3.39/run-logs/bidl-fattree-recovery-20261118/
+simulator/ns-3.39/run-logs/bidl-hadoop-recovery-20261118/*
+simulator/ns-3.39/run-logs/bidl-fattree-recovery-20261118/*
+!simulator/ns-3.39/run-logs/bidl-hadoop-recovery-20261118/spec.json
+!simulator/ns-3.39/run-logs/bidl-hadoop-recovery-20261118/submissions.jsonl
+!simulator/ns-3.39/run-logs/bidl-fattree-recovery-20261118/spec.json
+!simulator/ns-3.39/run-logs/bidl-fattree-recovery-20261118/submissions.jsonl
 simulator/ns-3.39/examples/consensus/results/
 simulator/ns-3.39/examples/consensus/workloads/gall/
 simulator/ns-3.39/examples/consensus/workloads/gsearch/
